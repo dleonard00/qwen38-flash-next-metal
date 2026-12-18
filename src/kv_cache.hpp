@@ -1,0 +1,169 @@
+#pragma once
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+#include "config.hpp"
+#include "sampler.hpp"
+#include "metal_bridge.h"
+
+namespace qwen38 {
+
+struct GpuSlice {
+    MMBuffer* buf      = nullptr;
+    size_t    offset   = 0;
+    size_t    size     = 0;
+    uint64_t  gpu_addr = 0;
+    void*     cpu_ptr  = nullptr;
+};
+
+class MetalArena {
+public:
+    static constexpr size_t SLAB_SIZE = 4ull << 30; // 4 GiB UltraFusion slabs
+
+    MetalArena(MMContext* ctx, size_t slab_bytes = SLAB_SIZE)
+        : ctx_(ctx), slab_bytes_(slab_bytes) {}
+
+    ~MetalArena() {
+        for (auto* b : slabs_) mm_buf_free(ctx_, b);
+    }
+
+    GpuSlice alloc(size_t bytes, size_t align = 256) {
+        size_t aligned = (bytes + align - 1) & ~(align - 1);
+        if (aligned == 0) aligned = align;
+        if (slabs_.empty() || cur_off_ + aligned > cur_cap_) {
+            size_t cap = std::max(slab_bytes_, aligned);
+            MMBuffer* b = mm_buf_alloc(ctx_, cap);
+            slabs_.push_back(b);
+            cur_cap_ = cap;
+            cur_off_ = 0;
+        }
+        MMBuffer* b = slabs_.back();
+        GpuSlice s{};
+        s.buf      = b;
+        s.offset   = cur_off_;
+        s.size     = bytes;
+        s.gpu_addr = mm_buf_gpu_addr(b) + cur_off_;
+        s.cpu_ptr  = (uint8_t*)mm_buf_contents(b) + cur_off_;
+        cur_off_  += aligned;
+        total_bytes_ += aligned;
+        return s;
+    }
+
+    const std::vector<MMBuffer*>& slabs() const { return slabs_; }
+    size_t total_bytes() const { return total_bytes_; }
+
+private:
+    MMContext* ctx_ = nullptr;
+    size_t slab_bytes_ = SLAB_SIZE;
+    std::vector<MMBuffer*> slabs_;
+    size_t cur_off_ = 0;
+    size_t cur_cap_ = 0;
+    size_t total_bytes_ = 0;
+};
+
+// Zero-Replay 7-slot Ring Snapshots for GDN (36 layers) — O(1) rollback (0.000 ms!)
+struct GdnLayerState {
+    static constexpr int    RING_SLOTS = 7;
+    static constexpr size_t CONV_ONE   = 3ull * Qwen38Config::GDN_QKV_DIM * 2ull; // 61,440 B
+    static constexpr size_t STATE_ONE  = (size_t)Qwen38Config::GDN_NV * Qwen38Config::GDN_DV * Qwen38Config::GDN_DK * 4ull; // 3,145,728 B
+
+    GpuSlice conv_ring;  // [7, 3, 10240] BF16 (430 KB)
+    GpuSlice state_ring; // [7, 48, 128, 128] F32 (22.0 MB)
+    int cur = 0;
+
+    void* conv_ptr(int s)  const { return (uint8_t*)conv_ring.cpu_ptr  + (size_t)s * CONV_ONE; }
+    void* state_ptr(int s) const { return (uint8_t*)state_ring.cpu_ptr + (size_t)s * STATE_ONE; }
+};
+
+// Zero-Replay 7-slot Ring Snapshots for Layer-1 PLE dilated conv1d (9 x 10240 BF16) + 2-token history!
+struct PleLayerState {
+    static constexpr int    RING_SLOTS = 7;
+    static constexpr size_t CONV_ONE   = (size_t)Qwen38Config::PLE_CONV_STATE * Qwen38Config::HC_H * 2ull; // 184,320 B
+
+    GpuSlice conv_ring; // [7, 9, 10240] BF16 (1.29 MB)
+    int cur = 0;
+    int32_t prev_ids[2] = {Qwen38Config::EOS_PLE, Qwen38Config::EOS_PLE};
+
+    void* conv_ptr(int s) const { return (uint8_t*)conv_ring.cpu_ptr + (size_t)s * CONV_ONE; }
+};
+
+struct QsaLayerCache {
+    GpuSlice k_cache;       // [max_ctx, 2, 256] BF16
+    GpuSlice v_cache;       // [max_ctx, 2, 256] BF16
+    GpuSlice idx_k_raw;     // [max_ctx, 128]    BF16 (raw indexer keys for exact group-4 compression!)
+    GpuSlice idx_k_comp;    // [max_ctx/4, 128]  BF16 (mean-pooled + RMSNorm + group-start RoPE!)
+};
+
+struct KVCacheSlot {
+    GdnLayerState gdn[Qwen38Config::NUM_GDN_LAYERS];
+    PleLayerState ple;
+    QsaLayerCache qsa[Qwen38Config::NUM_QSA_LAYERS];
+    QsaLayerCache mtp_qsa;
+
+    GpuSlice      mtp_hc_save; // [HC_H = 10240] BF16 (pre-mixer 4-stream hidden state for MTP!)
+    GpuSlice      mtp_pend_hc; // [16, 10240] BF16 queued exact target hidden states for 0.07 ms MTP KV refresh
+    GpuSlice      mtp_pend_id; // [16] int32
+
+    uint32_t max_ctx = 0;
+    uint32_t seq_len = 0;
+    uint32_t mtp_pos = 0;
+    uint32_t mtp_pend_cnt = 0;
+    uint32_t mtp_pend_start = 0;
+    float    accept_ema = 0.78f;
+    bool     has_mtp = false;
+
+    SampleParams        sp{};
+    XorShift64          rng{42ull};
+    PromptLookupDrafter pld;
+
+    void allocate(MetalArena& arena, uint32_t max_ctx_len, bool with_mtp) {
+        max_ctx = max_ctx_len;
+        has_mtp = with_mtp;
+        for (uint32_t i = 0; i < Qwen38Config::NUM_GDN_LAYERS; ++i) {
+            gdn[i].conv_ring  = arena.alloc((size_t)GdnLayerState::RING_SLOTS * GdnLayerState::CONV_ONE);
+            gdn[i].state_ring = arena.alloc((size_t)GdnLayerState::RING_SLOTS * GdnLayerState::STATE_ONE);
+        }
+        ple.conv_ring = arena.alloc((size_t)PleLayerState::RING_SLOTS * PleLayerState::CONV_ONE);
+
+        const size_t kv_bytes   = (size_t)max_ctx * Qwen38Config::QSA_KV_DIM * 2ull;
+        const size_t raw_bytes  = (size_t)max_ctx * Qwen38Config::IDX_HD * 2ull;
+        const size_t comp_bytes = (size_t)((max_ctx + 3u) / 4u) * Qwen38Config::IDX_HD * 2ull;
+        for (uint32_t i = 0; i < Qwen38Config::NUM_QSA_LAYERS; ++i) {
+            qsa[i].k_cache    = arena.alloc(kv_bytes);
+            qsa[i].v_cache    = arena.alloc(kv_bytes);
+            qsa[i].idx_k_raw  = arena.alloc(raw_bytes);
+            qsa[i].idx_k_comp = arena.alloc(comp_bytes);
+        }
+        if (with_mtp) {
+            mtp_qsa.k_cache    = arena.alloc(kv_bytes);
+            mtp_qsa.v_cache    = arena.alloc(kv_bytes);
+            mtp_qsa.idx_k_raw  = arena.alloc(raw_bytes);
+            mtp_qsa.idx_k_comp = arena.alloc(comp_bytes);
+        }
+        mtp_hc_save = arena.alloc((size_t)Qwen38Config::HC_H * 2ull);
+        mtp_pend_hc = arena.alloc(16ull * Qwen38Config::HC_H * 2ull);
+        mtp_pend_id = arena.alloc(16ull * sizeof(int32_t));
+        reset();
+    }
+
+    void reset() {
+        seq_len = 0;
+        mtp_pos = 0;
+        mtp_pend_cnt = 0;
+        mtp_pend_start = 0;
+        accept_ema = 0.78f;
+        pld.reset();
+        ple.cur = 0;
+        ple.prev_ids[0] = Qwen38Config::EOS_PLE;
+        ple.prev_ids[1] = Qwen38Config::EOS_PLE;
+        std::memset(ple.conv_ptr(0), 0, PleLayerState::CONV_ONE);
+        for (uint32_t i = 0; i < Qwen38Config::NUM_GDN_LAYERS; ++i) {
+            gdn[i].cur = 0;
+            std::memset(gdn[i].conv_ptr(0),  0, GdnLayerState::CONV_ONE);
+            std::memset(gdn[i].state_ptr(0), 0, GdnLayerState::STATE_ONE);
+        }
+    }
+};
+
+} // namespace qwen38
