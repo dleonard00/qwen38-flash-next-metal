@@ -664,9 +664,17 @@ int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {
         uint64_t target = ++ctx->event_counter;
         [ctx->queue commit:cbs count:1];
         [ctx->queue signalEvent:ctx->event value:target];
+        static uint64_t spin_limit_ns = 0;
+        if (spin_limit_ns == 0) {
+            const char* env_us = getenv("QWEN38_SPIN_US");
+            uint64_t us = env_us ? (uint64_t)strtoull(env_us, nullptr, 10) : 15000ULL;
+            if (us < 500ULL) us = 500ULL;
+            if (us > 100000ULL) us = 100000ULL;
+            spin_limit_ns = us * 1000ULL;
+        }
         uint64_t spin_start = monotonic_ns();
         while (ctx->event.signaledValue < target) {
-            if ((monotonic_ns() - spin_start) > 5000000ULL) {
+            if ((monotonic_ns() - spin_start) > spin_limit_ns) {
                 if (![ctx->event waitUntilSignaledValue:target timeoutMS:60000]) {
                     fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s)\n");
                     return -1;

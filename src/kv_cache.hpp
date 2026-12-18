@@ -21,8 +21,8 @@ class MetalArena {
 public:
     static constexpr size_t SLAB_SIZE = 4ull << 30; // 4 GiB UltraFusion slabs
 
-    MetalArena(MMContext* ctx, size_t slab_bytes = SLAB_SIZE)
-        : ctx_(ctx), slab_bytes_(slab_bytes) {}
+    MetalArena(MMContext* ctx, size_t slab_bytes = SLAB_SIZE, size_t total_hint = 0)
+        : ctx_(ctx), slab_bytes_(slab_bytes), total_hint_(total_hint) {}
 
     ~MetalArena() {
         for (auto* b : slabs_) mm_buf_free(ctx_, b);
@@ -31,35 +31,48 @@ public:
     GpuSlice alloc(size_t bytes, size_t align = 256) {
         size_t aligned = (bytes + align - 1) & ~(align - 1);
         if (aligned == 0) aligned = align;
-        if (slabs_.empty() || cur_off_ + aligned > cur_cap_) {
-            size_t cap = std::max(slab_bytes_, aligned);
-            MMBuffer* b = mm_buf_alloc(ctx_, cap);
-            slabs_.push_back(b);
-            cur_cap_ = cap;
-            cur_off_ = 0;
+        // First-fit across existing slabs to minimize tail fragmentation
+        for (size_t i = 0; i < slabs_.size(); ++i) {
+            if (slab_offs_[i] + aligned <= slab_caps_[i]) {
+                MMBuffer* b = slabs_[i];
+                size_t off = slab_offs_[i];
+                slab_offs_[i] += aligned;
+                total_bytes_ += aligned;
+                return GpuSlice{b, off, bytes, mm_buf_gpu_addr(b) + off, (uint8_t*)mm_buf_contents(b) + off};
+            }
         }
-        MMBuffer* b = slabs_.back();
-        GpuSlice s{};
-        s.buf      = b;
-        s.offset   = cur_off_;
-        s.size     = bytes;
-        s.gpu_addr = mm_buf_gpu_addr(b) + cur_off_;
-        s.cpu_ptr  = (uint8_t*)mm_buf_contents(b) + cur_off_;
-        cur_off_  += aligned;
+        size_t cap = slab_bytes_;
+        if (total_hint_ > total_slab_bytes_) {
+            constexpr size_t GRAN = 64ull << 20;
+            size_t rem = ((total_hint_ - total_slab_bytes_) + GRAN - 1) & ~(GRAN - 1);
+            if (rem < cap) cap = rem;
+        }
+        if (aligned > cap) {
+            constexpr size_t GRAN = 64ull << 20;
+            cap = (aligned + GRAN - 1) & ~(GRAN - 1);
+        }
+        MMBuffer* b = mm_buf_alloc(ctx_, cap);
+        slabs_.push_back(b);
+        slab_offs_.push_back(aligned);
+        slab_caps_.push_back(cap);
+        total_slab_bytes_ += cap;
         total_bytes_ += aligned;
-        return s;
+        return GpuSlice{b, 0, bytes, mm_buf_gpu_addr(b), mm_buf_contents(b)};
     }
 
     const std::vector<MMBuffer*>& slabs() const { return slabs_; }
     size_t total_bytes() const { return total_bytes_; }
+    size_t total_slab_bytes() const { return total_slab_bytes_; }
 
 private:
     MMContext* ctx_ = nullptr;
     size_t slab_bytes_ = SLAB_SIZE;
+    size_t total_hint_ = 0;
     std::vector<MMBuffer*> slabs_;
-    size_t cur_off_ = 0;
-    size_t cur_cap_ = 0;
+    std::vector<size_t> slab_offs_;
+    std::vector<size_t> slab_caps_;
     size_t total_bytes_ = 0;
+    size_t total_slab_bytes_ = 0;
 };
 
 // Zero-Replay 7-slot Ring Snapshots for GDN (36 layers) — O(1) rollback (0.000 ms!)
@@ -128,7 +141,7 @@ struct KVCacheSlot {
 
         const size_t kv_bytes   = (size_t)max_ctx * Qwen38Config::QSA_KV_DIM * 2ull;
         const size_t raw_bytes  = (size_t)max_ctx * Qwen38Config::IDX_HD * 2ull;
-        const size_t comp_bytes = (size_t)((max_ctx + 3u) / 4u) * Qwen38Config::IDX_HD * 2ull;
+        const size_t comp_bytes = (size_t)((max_ctx + 3u) / 4u + 64u) * Qwen38Config::IDX_HD * 2ull;
         for (uint32_t i = 0; i < Qwen38Config::NUM_QSA_LAYERS; ++i) {
             qsa[i].k_cache    = arena.alloc(kv_bytes);
             qsa[i].v_cache    = arena.alloc(kv_bytes);

@@ -6,7 +6,7 @@ METALLIB := xcrun -sdk macosx metallib
 CXXFLAGS := -std=c++20 -O3 -mcpu=native -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Inative -Isrc
 LDFLAGS  := -framework Metal -framework Foundation -lpthread
 
-all: build/qwen38-test build/libqwen38_metal.dylib
+all: build/qwen38-test build/libqwen38_metal.dylib build/qwen38-http
 
 metallib: build/qwen38.metallib
 
@@ -14,10 +14,10 @@ build:
 	mkdir -p build
 
 build/qwen38.air: metal/kernels_qwen38.metal metal/common.metal | build
-	$(METAL) -std=metal4.0 -O3 -Imetal -c metal/kernels_qwen38.metal -o build/qwen38.air
+	$(METAL) -std=metal4.1 -O3 -Imetal -c metal/kernels_qwen38.metal -o build/qwen38.air
 
 build/prefill.air: metal/kernels_prefill.metal metal/common.metal | build
-	$(METAL) -std=metal4.0 -O3 -Imetal -c metal/kernels_prefill.metal -o build/prefill.air
+	$(METAL) -std=metal4.1 -O3 -Imetal -c metal/kernels_prefill.metal -o build/prefill.air
 
 build/qwen38.metallib: build/qwen38.air build/prefill.air | build
 	$(METALLIB) build/qwen38.air build/prefill.air -o build/qwen38.metallib
@@ -31,5 +31,8 @@ build/qwen38-test: src/test_main.cpp build/metal_bridge.o src/*.hpp | build
 build/libqwen38_metal.dylib: src/c_api.cpp build/metal_bridge.o src/*.hpp | build
 	$(CXX) $(CXXFLAGS) -shared -fPIC src/c_api.cpp build/metal_bridge.o -o build/libqwen38_metal.dylib $(LDFLAGS)
 
+build/qwen38-http: src/http_server.cpp build/metal_bridge.o src/*.hpp | build
+	$(CXX) $(CXXFLAGS) src/http_server.cpp build/metal_bridge.o -o build/qwen38-http $(LDFLAGS)
+
 clean:
-	rm -f build/*.o build/*.air build/qwen38-test build/libqwen38_metal.dylib build/qwen38.metallib
+	rm -f build/*.o build/*.air build/qwen38-test build/libqwen38_metal.dylib build/qwen38-http build/qwen38.metallib

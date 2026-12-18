@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Lightweight prompt-only Jinja chat template + HF BPE encoder sidecar for qwen38-http.
+Never touched during decode or SSE streaming (0% CPU & 0 GIL during generation).
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+import jinja2
+from tokenizers import Tokenizer
+
+
+def main():
+    model_dir = Path(sys.argv[1])
+    tok = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
+    if hasattr(tok, "compile"):
+        tok = tok.compile()
+    tpl_src = (model_dir / "chat_template.jinja").read_text(encoding="utf-8")
+
+    def raise_exception(msg: str):
+        raise ValueError(msg)
+
+    env = jinja2.Environment(trim_blocks=False, lstrip_blocks=False, keep_trailing_newline=True)
+    env.globals["raise_exception"] = raise_exception
+    env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=False, **kw)
+    template = env.from_string(tpl_src)
+
+    sys.stdout.write("READY\n")
+    sys.stdout.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            body = json.loads(line)
+            endpoint = body.get("_endpoint", "openai_chat")
+
+            if endpoint == "openai_comp":
+                prompt = body.get("prompt", "")
+                if isinstance(prompt, list):
+                    prompt = prompt[0] if prompt else ""
+                ids = tok.encode(str(prompt), add_special_tokens=False).ids
+                temp_raw = body.get("temperature")
+                temperature = float(0.0 if temp_raw is None else temp_raw)
+                top_p_raw = body.get("top_p")
+                top_p = float((0.95 if temperature > 0.0 else 1.0) if top_p_raw is None else top_p_raw)
+                top_k_raw = body.get("top_k")
+                top_k = int((20 if temperature > 0.0 else 0) if top_k_raw is None else top_k_raw)
+                min_p = float(body.get("min_p") or 0.0)
+                stop = body.get("stop") or []
+                if isinstance(stop, str):
+                    stop = [stop]
+                out = {
+                    "ids": ids,
+                    "in_thinking": False,
+                    "stream": bool(body.get("stream", False)),
+                    "max_tokens": int(body.get("max_tokens") or 256),
+                    "temperature": temperature,
+                    "top_p": top_p,
+                    "top_k": top_k,
+                    "min_p": min_p,
+                    "seed": body.get("seed"),
+                    "stop": stop,
+                }
+                sys.stdout.write(json.dumps(out) + "\n")
+                sys.stdout.flush()
+                continue
+
+            if endpoint == "anthropic":
+                messages = []
+                system = body.get("system")
+                if system:
+                    if isinstance(system, str):
+                        messages.append({"role": "system", "content": system})
+                    elif isinstance(system, list):
+                        messages.append({
+                            "role": "system",
+                            "content": "\n".join(b.get("text", "") for b in system if isinstance(b, dict)),
+                        })
+                for m in (body.get("messages") or []):
+                    c = m.get("content", "")
+                    if isinstance(c, list):
+                        c = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+                    messages.append({"role": m.get("role", "user"), "content": c})
+
+                thinking_cfg = body.get("thinking")
+                if isinstance(thinking_cfg, dict):
+                    enable_thinking = thinking_cfg.get("type", "enabled") != "disabled"
+                else:
+                    enable_thinking = bool(body.get("enable_thinking", True))
+                reasoning_effort = body.get("reasoning_effort", "low")
+                if reasoning_effort not in ("low", "medium", "xhigh"):
+                    reasoning_effort = "low"
+                tools = body.get("tools") or None
+                temp_raw = body.get("temperature")
+                temperature = float(0.0 if temp_raw is None else temp_raw)
+                top_p_raw = body.get("top_p")
+                top_p = float((0.95 if temperature > 0.0 else 1.0) if top_p_raw is None else top_p_raw)
+                top_k_raw = body.get("top_k")
+                top_k = int((20 if temperature > 0.0 else 0) if top_k_raw is None else top_k_raw)
+                min_p = float(body.get("min_p") or 0.0)
+                stop = body.get("stop_sequences") or []
+                if isinstance(stop, str):
+                    stop = [stop]
+                max_tokens = int(body.get("max_tokens") or 1024)
+            else:
+                messages = []
+                for m in (body.get("messages") or []):
+                    c = m.get("content", "")
+                    if isinstance(c, list):
+                        parts = []
+                        for p in c:
+                            if isinstance(p, str):
+                                parts.append(p)
+                            elif isinstance(p, dict) and p.get("type") == "text":
+                                parts.append(p.get("text", ""))
+                        c = "".join(parts)
+                    messages.append({"role": m.get("role", "user"), "content": c})
+                ctk = body.get("chat_template_kwargs") or {}
+                enable_thinking = ctk.get("enable_thinking", body.get("enable_thinking", True))
+                reasoning_effort = ctk.get("reasoning_effort", body.get("reasoning_effort", "low"))
+                if reasoning_effort not in ("low", "medium", "xhigh"):
+                    reasoning_effort = "low"
+                tools = body.get("tools") or None
+                temp_raw = body.get("temperature")
+                temperature = float(1.0 if temp_raw is None else temp_raw)
+                top_p_raw = body.get("top_p")
+                top_p = float((0.95 if temperature > 0.0 else 1.0) if top_p_raw is None else top_p_raw)
+                top_k_raw = body.get("top_k")
+                top_k = int((20 if temperature > 0.0 else 0) if top_k_raw is None else top_k_raw)
+                min_p = float(body.get("min_p") or 0.0)
+                stop = body.get("stop") or []
+                if isinstance(stop, str):
+                    stop = [stop]
+                max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 1024)
+
+            rendered = template.render(
+                messages=messages,
+                add_generation_prompt=True,
+                enable_thinking=bool(enable_thinking),
+                reasoning_effort=reasoning_effort,
+                tools=tools,
+            )
+            ids = tok.encode(rendered, add_special_tokens=False).ids
+            out = {
+                "ids": ids,
+                "in_thinking": bool(enable_thinking),
+                "stream": bool(body.get("stream", False)),
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "top_p": top_p,
+                "top_k": top_k,
+                "min_p": min_p,
+                "seed": body.get("seed"),
+                "stop": stop,
+            }
+            sys.stdout.write(json.dumps(out) + "\n")
+            sys.stdout.flush()
+        except Exception as e:
+            sys.stdout.write(json.dumps({"error": str(e)}) + "\n")
+            sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
