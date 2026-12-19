@@ -207,6 +207,7 @@ public:
         idx8_.clear(); prev8_.clear();
         idx6_.clear(); prev6_.clear();
         cooldown_ = 0;
+        streak_ = 0;
     }
     void ingest(const int32_t* ids, size_t n) {
         reset();
@@ -231,8 +232,14 @@ public:
         if (cooldown_ > 0) cooldown_--;
     }
     void on_result(int n_proposed, int n_accepted) {
-        if (n_proposed >= 3 && n_accepted < 2) cooldown_ = 24;
+        if (n_proposed >= 3 && n_accepted == n_proposed) {
+            streak_ = std::min(streak_ + 1, 16);
+        } else {
+            streak_ = 0;
+            if (n_proposed >= 3 && n_accepted < 2) cooldown_ = 24;
+        }
     }
+    int streak() const { return streak_; }
     int try_draft(int32_t /*anchor*/, int max_d, int32_t* out) const {
         if (cooldown_ > 0 || hist_.size() < 10) return 0;
         const size_t sz = hist_.size();
@@ -281,6 +288,7 @@ private:
     std::unordered_map<uint64_t, uint32_t> idx8_, prev8_;
     std::unordered_map<uint64_t, uint32_t> idx6_, prev6_;
     int cooldown_ = 0;
+    int streak_ = 0;
 };
 
 } // namespace qwen38

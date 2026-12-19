@@ -46,8 +46,11 @@ ensure_env() {
     if [[ ! -d "$DIR/.venv" ]]; then
         uv sync
     fi
-    if [[ ! -f "$DIR/build/qwen38-http" || ! -f "$DIR/build/libqwen38_metal.dylib" || ! -f "$DIR/build/qwen38.metallib" ]]; then
-        make -j4 metallib && make -j4 all
+    if [[ ! -f "$DIR/build/qwen38.metallib" ]] && xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+        make -j4 metallib
+    fi
+    if [[ ! -f "$DIR/build/qwen38-http" || ! -f "$DIR/build/libqwen38_metal.dylib" ]]; then
+        make -j4 all
     fi
 }
 

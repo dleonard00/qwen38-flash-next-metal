@@ -4,28 +4,29 @@ Bare-metal **C++20 / Metal 4.1 (`MTL4CommandBuffer` + Hardware NAX)** inference 
 
 **100% Mathematically Lossless:** Native MLX Q8 (`g=64`) trunk + Q4 (`g=64`) 512-expert MoE + FP32 GDN recurrent state + exact greedy (`T=0`) and Leviathan/Chen (`T>0`) MTP speculative tree decoding.
 
-### Headline Verified Results (Apple M5 Ultra 512 GB, Move 37 R5)
+### Headline Verified Results (Apple M5 Ultra 512 GB, Move 37 R6)
 
-| Metric | Control 0 (`mlx-serve 26.12.4`) | Move 37 R3/R4 | **Move 37 R5 Winner (`qwen38-http`)** | Gain |
+| Metric | Control 0 (`mlx-serve 26.12.4`) | Move 37 R5 (`5adfce0`) | **Move 37 R6 Winner (`qwen38-http`)** | Gain |
 | --- | ---: | ---: | ---: | --- |
-| **Cold Startup (`start.sh`)** | `9.0 – 19.0 s` | `2.73 s` (`2.51 s` R4) | **`2.51 s`** (`2.30 s` C++ load, 3-way parallel) | **3.6 – 7.6× vs C0** |
-| **Memory RSS / Swap Delta** | `67.55 GiB` / `0 MB` | `70.36 -> 73.74 GiB` (8 slots) | **`69.50 -> 72.78 GiB` (16 slots; `74.89` @ `c16`) / `0.0 MB`** | **`-0.96 GiB` RSS with 2× slots** |
+| **Cold Startup (`start.sh`)** | `9.0 – 19.0 s` | `2.51 s` | **`2.47 – 2.52 s`** (`2.29 s` C++ load, Zero-Xcode fallback) | **3.6 – 7.7× vs C0** |
+| **Memory RSS / Swap Delta** | `67.55 GiB` / `0 MB` | `69.50 -> 74.89 GiB` (`c16`) | **`69.50 -> 74.09 GiB` (`c16`, 16 lazy slots) / `0.0 MB`** | **`-0.80 GiB` peak RSS vs R5** |
 | **Pure AR (`B=1`, C++ CLI)** | — | `99.52 tok/s` | **`99.52 tok/s`** (`20/20` C0 gold, `PASS(-1)`) | Exact lossless parity |
-| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `174.13 tok/s` mean | `209.43` med / `244.35` peak | **`208.48 – 209.53` med / `240.35` peak** | **1.20× vs C0** |
-| **`c1 T=0.6` Median (Lossless Spec)** | — | `199.96 tok/s` | **`201.16 tok/s`** (peak `232.15`) | Exact Leviathan-Chen `T>0` |
-| **`file_edit` Verbatim Edit (8-Gram PLD)** | — | — | **`262.52 tok/s`** (`162.8 ms` TTFT, 256 tok) | **+26% vs `c1` med (100% bit-exact)** |
-| **Thinking Mode (`T=0.0`)** | `182.88 tok/s` | `229.52 tok/s` | **`220.49 tok/s`** (PASS) | **1.21× vs C0** |
-| **`c4` Concurrent (`T=0.0`, 4 streams)** | `181.75 tok/s` agg | `286.78` e2e / `339.31` sum | **`298.98` agg e2e / `396.61` sum** (`472.9` C++) | **+16.9% sum_dec vs R4 (1.65× C0)** |
-| **`c4` Concurrent (`T=0.6`, 4 streams)** | — | `281.73` e2e / `328.49` sum | **`295.29` agg e2e / `377.82` sum** | **+15.0% sum_dec vs R4** |
-| **`c8` Concurrent (`T=0.0`, 8 streams)** | — | `332.82` e2e / `422.17` sum | **`373.76` agg e2e / `468.55` sum** (`560.5` C++) | **+12.3% e2e / +11.0% sum vs R4** |
-| **`c8` Concurrent (`T=0.6`, 8 streams)** | — | `331.07` e2e / `425.24` sum | **`338.88` agg e2e / `451.05` sum** | **+6.1% sum_dec vs R4** |
-| **`c16` Concurrent (`T=0.0`, 16 streams)** | — | *(8-slot max)* | **`431.23` agg e2e / `526.25` sum** (`703.8` C++) | **NEW 16-slot Hetero Bayes (`225.6 ms` TTFT)** |
-| **`c16` Concurrent (`T=0.6`, 16 streams)** | — | *(8-slot max)* | **`394.14` agg e2e / `485.45` sum** (`528.1` C++) | **NEW 16-slot lossless `T>0` (`217.6 ms` TTFT)** |
-| **`4K` Cold Prefill** | `3,264.0 tok/s` | `4,279.0 tok/s` (`0.966 s`) | **`4,506.6 tok/s`** (`0.917 s` HTTP; **`5,002.8` C++**) | **1.38× vs C0 (`+5.3%` HTTP vs R4)** |
-| **`4K` Warm Prefix Cache (`sys+new Q`)** | `290.3 ms` (`5.21×`) | `116.2 ms` (`4064/4128`) | **`57.1 ms`** (`4,105/4,128` cached, **`16.1×` cold**) | **2.04× faster than R4 / 5.08× vs C0** |
-| **`16K` Cold Prefill** | `5,150.2 tok/s` | `4,626.5 tok/s` (`3.489 s`) | **`4,632.1` med / `4,634.1` peak** (**`4,844.2` C++**) | **+73 tok/s CLI (`3/3` Needle PASS)** |
-| **`16K` Warm Prefix Cache (`sys+new Q`)** | — | `81.1 ms` (`16096/16136`) | **`60.6 ms`** (`16,116/16,136` cached, **`57.5×` cold**) | **1.34× faster than R4** |
-| **`16K` Decode (`160` tok @ 16K ctx)** | `22.36 tok/s` | `142.42 tok/s` (`99.7 ms` TTFT) | **`138.41 tok/s`** (`77.5 ms` TTFT) | **6.19× faster than C0** |
+| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `174.13 tok/s` mean | `208.48 – 209.53` med / `240.35` peak | **`209.18 – 209.48` med / `236.30` peak** | **1.20× vs C0** |
+| **`c1 T=0.6` Median (Lossless Spec)** | — | `201.16 tok/s` (peak `232.15`) | **`196.72 tok/s`** (peak `232.24`) | Exact Leviathan-Chen `T>0` |
+| **`file_edit` Verbatim Edit (Escalating 8-Gram PLD)** | — | `262.52 tok/s` (256 tok) | **`336.18 – 336.46 tok/s`** (`862` tok, `B=6→16`, `PASS`) | **`+28.1%` vs R5 (100% bit-exact)** |
+| **Thinking Mode (`T=0.0` / `T=0.6`)** | `182.88 tok/s` | `220.49 tok/s` | **`224.22` (`T=0`) / `215.44` (`T=0.6`) tok/s** (PASS) | **1.23× vs C0 (`+1.7%` vs R5)** |
+| **`c4` Concurrent (`T=0.0`, 4 streams)** | `181.75 tok/s` agg | `298.98` agg / `396.61` sum | **`319.79` agg e2e / `394.50` sum** (`121.0 ms` TTFT) | **`+7.0%` agg vs R5 (1.76× C0)** |
+| **`c4` Concurrent (`T=0.6`, 4 streams)** | — | `295.29` agg / `377.82` sum | **`313.80` agg e2e / `385.39` sum** (`120.5 ms` TTFT) | **`+6.3%` agg / `+2.0%` sum vs R5** |
+| **`c8` Concurrent (`T=0.0`, 8 streams)** | — | `373.76` agg / `468.55` sum | **`381.83` agg e2e / `450.92` sum** (`555.1` C++, `176.2 ms` TTFT) | **`+2.2%` agg vs R5** |
+| **`c8` Concurrent (`T=0.6`, 8 streams)** | — | `338.88` agg / `451.05` sum | **`378.60` agg e2e / `440.11` sum** (`174.2 ms` TTFT) | **`+11.7%` agg vs R5** |
+| **`c16` Concurrent (`T=0.0`, 16 streams)** | — | `431.23` agg / `526.25` sum | **`486.61` agg e2e / `545.29` sum** (`638.4` C++, `267.4 ms` TTFT) | **`+12.8%` agg / `+3.6%` sum vs R5** |
+| **`c16` Concurrent (`T=0.6`, 16 streams)** | — | `394.14` agg / `485.45` sum | **`474.81` agg e2e / `529.11` sum** (`563.0` C++, `264.7 ms` TTFT) | **`+20.5%` agg / `+9.0%` sum vs R5** |
+| **`4K` Cold Prefill** | `3,264.0 tok/s` | `4,506.6 tok/s` (`0.917 s`) | **`4,808.2 tok/s`** (`0.859 s` HTTP; **`5,037.2` C++**) | **1.47× vs C0 (`+6.7%` HTTP vs R5)** |
+| **`4K` Warm Prefix Cache (`sys+new Q`)** | `290.3 ms` (`5.21×`) | `57.1 ms` (`4,105/4,128`) | **`49.6 ms`** (`4,105/4,128` cached, **`17.3×` cold**) | **`-13.1%` vs R5 / `5.85×` vs C0** |
+| **`8K` Cold Prefill** | — | `4,880.0` C++ | **`4,977.5 – 4,980.5 tok/s`** (`1.621 s` HTTP; **`5,010.1` C++**) | **`+130 tok/s` C++ (`PASS`)** |
+| **`16K` Cold Prefill** | `5,150.2 tok/s` | `4,632.1` med / `4,634.1` peak | **`4,911.2` med / `4,913.8` peak** (`3.285 s` HTTP; **`4,940.3` C++**) | **`+6.0%` (`+279 tok/s`) HTTP vs R5 (`3/3` Needle PASS)** |
+| **`16K` Warm Prefix Cache (`sys+new Q`)** | — | `60.6 ms` (`16,116/16,136`) | **`44.2 ms`** (`16,116/16,136` cached, **`74.3×` cold**) | **`-27.1%` faster than R5 (`1.37×`)** |
+| **`16K` Decode (`160` tok @ 16K ctx)** | `22.36 tok/s` | `138.41 tok/s` (`77.5 ms` TTFT) | **`146.62 tok/s`** (`65.5 ms` TTFT) | **`6.56×` vs C0 (`+5.9%` vs R5)** |
 | **`16K` Needle-in-a-Haystack (10/50/90%)** | `3/3 PASS` | `3/3 PASS` | **`3/3 PASS`** (`COBALT-4193`, `QUARTZ-7721`, `AMBER-5508`) | Exact sparse indexer parity |
 | **Anthropic `/v1/messages` & OpenAI `/v1/completions`** | `2/2 PASS` | `4/4 PASS` | **`4/4 PASS`** (Sync + SSE on both endpoints) | Full `thinking` + `text` blocks |
 
@@ -35,7 +36,7 @@ Bare-metal **C++20 / Metal 4.1 (`MTL4CommandBuffer` + Hardware NAX)** inference 
 
 - **Primary Target:** Single **Apple M5 Ultra Mac Studio (512 GB unified memory)** — 80-core Metal 4.1 GPU with Hardware NAX (`120.8 TFLOPS` BF16 NAX, `990.7 GB/s` measured DRAM bandwidth, `192 MB` SLC), running **macOS 26.2+ / 27+** with stock `iogpu.wired_limit_mb=0`.
 - **Also Compatible With:** Any Apple Silicon Mac with Metal 4.0/4.1 + Hardware NAX and **≥ 96 GB unified memory** (128 GB M5 Max fits comfortably at `~70–77 GiB` RSS with `0 MB` swap).
-- **Toolchain:** Xcode Command Line Tools (`xcrun metal`, `xcrun metallib`, `clang++` C++20) and [`uv`](https://docs.astral.sh/uv/) for isolated Python environment management.
+- **Toolchain:** Xcode Command Line Tools (`clang++` C++20; **Zero-Xcode runtime Metal 4.1 compilation** automatically compiles `metal/*.metal` at startup if full Xcode `xcrun metal`/`metallib` is absent!) and [`uv`](https://docs.astral.sh/uv/) for isolated Python environment management.
 
 ---
 
@@ -84,6 +85,13 @@ hf download ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw \
 - **Split Lazy 16-Slot `gdn_arena_` / `qsa_kv_arena_` + Dual-Die GPU `zero_u32` Reset (`-0.96 GiB` RSS with `2×` slots!):** Allocates only slot 0 eagerly at cold start (`1.46 GiB` vs `11.67 GiB` upfront KV, dropping C++ init to `2.30 s` and cold RSS to `69.50 GiB`!) and replaces `113 MB` CPU `memset` resets with `0.15 ms` dual-die GPU `zero_u32` (`990 GB/s`), preventing M5 Ultra Die-0 page pinning.
 - **8 KB Single-Buffered 8-SG NAX Prefill (`gemm_q8_nax_128x64_sb8`, `hc_mix_up_reduce_nax_64_sb`), In-Place `gdn_wy_prep_32_v2` + `fast::exp2`, `moe_nax_min_b=48`, & Penultimate `<|im_end|>` Turn-Boundary Caching (`4K` Warm `2.04×`, `16K` Warm `1.34×`):** Pushes 4K C++ prefill past **`5,002.8 tok/s`** (`4,506.6 tok/s` live HTTP with `MAX_CHUNK=4160`), 16K C++ to **`4,844.2 tok/s`** (`4,634.1` HTTP), and slashes `sys + new Q` warm TTFT to **`57.1 ms`** (`4K`, `16.1×` cold) and **`60.6 ms`** (`16K`, `57.5×` cold), paired with a 64-entry `45×` faster turn-boundary LRU cache in `tokenizer_helper.py`.
 - **Strict 8-Gram/6-Gram Zero-Cost PLD (`cooldown=24`) + 3-Way Parallel Startup + System Hardening:** Delivers **`262.52 tok/s`** (`+26%` over `c1` median) on verbatim `file_edit` tasks with zero regressions on general prose/code, launches `detok.load || tok_client.start || eng.init` in 3-way parallel, and guards against macOS App Nap / GPU throttling via `NSActivityLatencyCritical` + `caffeinate -dims`.
+
+### Move 37 R6 Breakthroughs (`4,808` 4K / `4,980` 8K / `4,914` 16K HTTP Prefill, `44.2 ms` 16K Warm, `486.6 / 545.3` `c16`, `336.5` `file_edit`, `146.6` 16K Decode, Zero-Xcode Metal 4.1)
+- **Zero-Split Inline Prefix Checkpoint + Deferred Save After Token 0 (`+302 tok/s` 4K HTTP, `+279 tok/s` 16K HTTP, `-27.1%` 16K Warm TTFT!):** Previously, auto-snapshotting at the penultimate `<|im_end|>` split off a tiny ~20-token trailing chunk (forcing an extra `69.4 GiB` weight DRAM pass) and executed `prefix_cache_.save()` synchronously before emitting token 0. Move 37 R6 captures `s_snap_ple_conv_`/`s_snap_gdn_conv_`/`s_snap_gdn_state_`/`s_snap_mtp_hc_` (`111 MiB` scratch) via `mm_enc_copy_buf` **inline inside the single prefill chunk**, streams `first_tok` to the HTTP client immediately, and commits `PrefixCache::save_from_snap()` AFTER token 0 is pushed — lifting live HTTP `4K` from `4,506.6 -> 4,808.2 tok/s`, `16K` from `4,632.1 -> 4,911.2–4,913.8 tok/s`, and slashing warm TTFT to **`49.6 ms`** (`4K`, `17.3×`) and **`44.2 ms`** (`16K`, `74.3×`)!
+- **`MAX_CHUNK=8192` + `16 KB` `BK=128` Hardware NAX Q8 Dense & Q4 MoE Prefill (`gemm_q8_nax_128x64_bk128`, `moe_q4_bucket_gu_swiglu_nax_bk128`, `moe_q4_bucket_down_nax_bk128_atomic`):** Halves 16K weight passes (`4 -> 2` chunks, `-139 GiB` DRAM) and 8K (`2 -> 1` chunk), doubles NAX K-depth (`BK=64 -> 128`, halving threadgroup barriers `80 -> 40` in MoE `gu` and `20 -> 10` in `down`) with coalesced `ulong2` 16B epilogues through dead `smW` and zero register spill (`<= 8,192` floats/TG), pushing raw C++ prefill to **`5,037.2 tok/s` (4K)**, **`5,010.1 tok/s` (8K)**, and **`4,940.3 tok/s` (16K)**!
+- **Diverse-Prompt `c8`/`c16` MoE Crossover & Birthday-Paradox Budget (`moe_nax_min_b=96`, `B<=64` Fused Router/MoE, `C16_MAX_B=48`, `C16_HI_K=2`, `TokGuard 16ms/4096`):** Eliminates `p_moe_gather_`, separate `moe_combine`, and `cnt<=3` stack-spilling NAX fallback at `B=48..64` while cutting redundant MTP drafts by 33% and avoiding 512-expert birthday-paradox explosion on 16 diverse HTTP prompts — boosting live HTTP `c4` to **`319.8 / 313.8 agg`** (`+7.0% / +6.3%`), `c8 T=0.6` to **`378.6 agg`** (`+11.7%`), and `c16` to **`486.6 / 545.3` (`T=0`, `+12.8%`)** and **`474.8 / 529.1` (`T=0.6`, `+20.5%`)** while lowering peak `c16` RSS by **`-0.80 GiB`** (`74.89 -> 74.09 GiB`)!
+- **Escalating 8-Gram PLD (`B=6 -> B=16`, `0.00 MB` Extra Ring RAM, Exact Rollback+Replay):** On `streak >= 2` verbatim matches, snapshots PLE+36 GDN states into `s_snap_*` (`0.11 ms` GPU DMA), verifies up to `15` draft tokens in ONE GPU pass, and rolls back + replays `n_acc + 1` on any mismatch — rocketing verbatim `file_edit` from `262.52 -> 336.18–336.46 tok/s` (`+28.1%`, 100% bit-exact)!
+- **Zero-Xcode Runtime Metal 4.1 Fallback (`native/metal_bridge.mm`, `src/http_server.cpp`, `start.sh`):** Automatically compiles `metal/{common,kernels_qwen38,kernels_prefill}.metal` with `MTLLanguageVersion4_1` at startup when precompiled `build/qwen38.metallib` is absent — verified `20/20` C0 Gold, `0.00000000` repeat determinism, and `0.00000000` Uniform vs Hetero parity on CommandLineTools-only Macs!
 
 ---
 
@@ -164,6 +172,12 @@ uv sync
 | --- | --- | --- |
 | `QWEN38_HETERO_BATCH` | `1` | Enable Move 37 Heterogeneous Per-Stream Marginal-Gain Bayes Packing (`0` = uniform/EMA) |
 | `QWEN38_HETERO_MAX_B` | `64` | Maximum packed verification tokens per batch step (`16..64`) |
+| `QWEN38_C16_MAX_B` | `48` | Packed verify token cap when `>= 10` concurrent streams are active (avoids 512E birthday-paradox bloat) |
+| `QWEN38_C16_HI_K` | `2` | Max MTP draft steps when `>= 10` concurrent streams are active (`0..3`) |
+| `QWEN38_MOE_NAX_MIN_B` | `96` | Batch threshold switching from zero-gather fused Q4 MoE (`B<=64`) to bucketed NAX MoE |
+| `QWEN38_MAX_CHUNK` | `8192` | Maximum prefill chunk size (`4160`..`8192`, halves 8K/16K weight DRAM passes) |
+| `QWEN38_Q8_BK128` | `1` | Enable `16 KB` `BK=128` Hardware NAX Q8 dense prefill (`gemm_q8_nax_128x64_bk128`) |
+| `QWEN38_MOE_BK128` | `1` | Enable `16 KB` `BK=128` Hardware NAX Q4 MoE prefill (`moe_q4_bucket_*_bk128`) |
 | `QWEN38_SPIN_US` | `15000` | P-core DVFS spin-then-wait duration (µs) on `MTLSharedEvent` completion |
 | `USE_PY` | unset (`0`) | Set to `1` in `./start.sh` to fall back to the legacy FastAPI `server.py` transport |
 | `QWEN38_NO_PLE_WARMUP` | unset (`0`) | Set to `1` to disable background PLE `mmap` page-fault warmup on machines with ≥192 GiB RAM |

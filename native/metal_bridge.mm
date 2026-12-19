@@ -83,12 +83,41 @@ MMContext* mm_init(const char* metallib_path) {
         NSError* err = nil;
         id<MTLLibrary> lib = nil;
         if (metallib_path && metallib_path[0] != '\0') {
-            NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib_path]];
-            lib = [dev newLibraryWithURL:url error:&err];
-            if (!lib) {
-                fprintf(stderr, "[metal] Failed to load metallib '%s': %s\n",
-                        metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
-                return nullptr;
+            NSString* pathStr = [NSString stringWithUTF8String:metallib_path];
+            BOOL isDir = NO;
+            BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:pathStr isDirectory:&isDir];
+            if (exists && (isDir || [pathStr hasSuffix:@".metal"])) {
+                // Zero-Xcode Runtime Metal 4.1 Fallback: compile metal/ sources directly via macOS Metal framework!
+                NSString* metalDir = isDir ? pathStr : [pathStr stringByDeletingLastPathComponent];
+                NSString* commonSrc  = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"common.metal"] encoding:NSUTF8StringEncoding error:&err];
+                NSString* mainSrc    = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"kernels_qwen38.metal"] encoding:NSUTF8StringEncoding error:&err];
+                NSString* prefillSrc = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"kernels_prefill.metal"] encoding:NSUTF8StringEncoding error:&err];
+                if (!commonSrc || !mainSrc || !prefillSrc) {
+                    fprintf(stderr, "[metal] Failed to read .metal sources in '%s': %s\n",
+                            metalDir.UTF8String, err ? err.localizedDescription.UTF8String : "unknown");
+                    return nullptr;
+                }
+                auto stripInc = [](NSString* s) -> NSString* {
+                    return [s stringByReplacingOccurrencesOfString:@"#include \"common.metal\"" withString:@""];
+                };
+                NSString* combined = [NSString stringWithFormat:@"%@\n%@\n%@\n", commonSrc, stripInc(mainSrc), stripInc(prefillSrc)];
+                MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+                opts.languageVersion = (MTLLanguageVersion)((4 << 16) | 1); // Metal 4.1
+                lib = [dev newLibraryWithSource:combined options:opts error:&err];
+                if (!lib) {
+                    fprintf(stderr, "[metal] Runtime Metal 4.1 compile failed: %s\n",
+                            err ? err.localizedDescription.UTF8String : "unknown");
+                    return nullptr;
+                }
+                fprintf(stderr, "[metal] Compiled Metal 4.1 kernels at runtime from %s (Zero-Xcode mode)\n", metalDir.UTF8String);
+            } else {
+                NSURL* url = [NSURL fileURLWithPath:pathStr];
+                lib = [dev newLibraryWithURL:url error:&err];
+                if (!lib) {
+                    fprintf(stderr, "[metal] Failed to load metallib '%s': %s\n",
+                            metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
+                    return nullptr;
+                }
             }
         }
 

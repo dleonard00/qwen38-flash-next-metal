@@ -251,7 +251,7 @@ public:
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[8] = {};
+    int32_t toks[32] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -419,7 +419,7 @@ public:
             // 0.000 ms wait when single client (open_conns <= 1 && inflight_tok == 0);
             // when concurrent burst arrives, wait up to 8 ms for peers finishing tokenization so all enter ONE prefill_batch_cold!
             if (pending.size() < free_slots.size() && (inflight_tok.load(std::memory_order_relaxed) > 0 || open_conns.load(std::memory_order_relaxed) > 1)) {
-                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
                 while (!stop_flag.load() && pending.size() < free_slots.size()) {
                     int oc = open_conns.load(std::memory_order_relaxed);
                     int itok = inflight_tok.load(std::memory_order_relaxed);
@@ -443,7 +443,7 @@ public:
         uint32_t cold_sum = 0u;
         for (auto& req : batch) {
             uint32_t plen = (uint32_t)req->prompt_ids.size();
-            if (plen >= 2u && plen <= 512u && cold_sum + plen <= 2048u && !eng->has_prefix_match(req->prompt_ids.data(), plen)) {
+            if (plen >= 2u && plen <= 512u && cold_sum + plen <= 4096u && !eng->has_prefix_match(req->prompt_ids.data(), plen)) {
                 cold_reqs.push_back(req);
                 cold_sum += plen;
             } else {
@@ -511,6 +511,8 @@ public:
             uint32_t cached = eng->stats().last_cached_tokens;
             sync_stats();
             register_slot(sid, req, first_tok, cached);
+            // Commit deferred zero-split inline prefix cache AFTER token 0 is pushed to the HTTP client!
+            eng->commit_pending_prefix_snap();
         }
     }
 
@@ -546,8 +548,8 @@ public:
                 int sid = it->first;
                 ActiveSlot& sl = it->second;
                 int rem = sl.req->max_tokens - (int)sl.gen_tokens;
-                int32_t out_buf[8];
-                int n_em = eng->step_c1_spec(sid, sl.anchor_tok, out_buf, std::min(std::max(rem, 1), 6));
+                int32_t out_buf[16];
+                int n_em = eng->step_c1_spec(sid, sl.anchor_tok, out_buf, std::min(std::max(rem, 1), 16));
                 sync_stats();
                 if (n_em <= 0 || handle_tokens(sl, out_buf, n_em)) {
                     active.erase(sid);
@@ -1392,7 +1394,9 @@ int main(int argc, char** argv) {
     }
 
     if (metallib.empty()) {
-        metallib = repo_dir + "/build/qwen38.metallib";
+        std::string pre = repo_dir + "/build/qwen38.metallib";
+        if (access(pre.c_str(), R_OK) == 0) metallib = pre;
+        else metallib = repo_dir + "/metal";
     }
 
     auto t0 = std::chrono::steady_clock::now();
@@ -1430,6 +1434,7 @@ int main(int argc, char** argv) {
     eng.set_use_draft_q4(use_draft_q4);
     eng.set_use_pld(use_pld);
     eng.set_use_prefix_cache(use_prefix_cache);
+    eng.set_defer_prefix_save(true);
     eng.set_max_draft_batch(batch_k);
 
     NativeEngineWorker worker;

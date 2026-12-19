@@ -206,6 +206,87 @@ public:
         entries_.push_front(std::move(e));
     }
 
+    // Move 37 R6: Zero-Split Inline Snapshot Save (commits pre-captured GDN+PLE+MTP_HC snap + append-only QSA KV AFTER token 0!)
+    void save_from_snap(const int32_t* toks, uint32_t n, const KVCacheSlot& src,
+                        const GpuSlice& snap_ple_conv, const int32_t snap_ple_prev[2],
+                        const GpuSlice& snap_gdn_conv, const GpuSlice& snap_gdn_state,
+                        const GpuSlice& snap_mtp_hc, uint32_t snap_mtp_pos) {
+        if (!ctx_ || n < 32u) return;
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->tokens.size() == n && std::memcmp(it->tokens.data(), toks, n * sizeof(int32_t)) == 0) {
+                entries_.splice(entries_.begin(), entries_, it);
+                return;
+            }
+        }
+        const uint32_t ng = n / Qwen38Config::IDX_COMPRESS;
+        const size_t kv_b   = (size_t)n  * Qwen38Config::QSA_KV_DIM * 2ull;
+        const size_t raw_b  = (size_t)n  * Qwen38Config::IDX_HD * 2ull;
+        const size_t comp_b = (size_t)ng * Qwen38Config::IDX_HD * 2ull;
+        const size_t qsa_one = 2ull * kv_b + raw_b + comp_b;
+
+        const bool save_mtp = (src.has_mtp && snap_mtp_pos > 0 && snap_mtp_pos <= n);
+        const uint32_t mng = save_mtp ? (snap_mtp_pos / Qwen38Config::IDX_COMPRESS) : 0u;
+        const size_t mkv_b  = save_mtp ? ((size_t)snap_mtp_pos * Qwen38Config::QSA_KV_DIM * 2ull) : 0ull;
+        const size_t mraw_b = save_mtp ? ((size_t)snap_mtp_pos * Qwen38Config::IDX_HD * 2ull) : 0ull;
+        const size_t mcmp_b = save_mtp ? ((size_t)mng * Qwen38Config::IDX_HD * 2ull) : 0ull;
+        const size_t mtp_kv_tot = save_mtp ? (2ull * mkv_b + mraw_b + mcmp_b) : 0ull;
+        const size_t mtp_hc_sz  = save_mtp ? src.mtp_hc_save.size : 0ull;
+
+        auto a256 = [](size_t v) { return (v + 255ull) & ~255ull; };
+        Entry e;
+        e.tokens.assign(toks, toks + n);
+        e.ple_prev[0] = snap_ple_prev[0];
+        e.ple_prev[1] = snap_ple_prev[1];
+        e.mtp_pos = save_mtp ? snap_mtp_pos : 0u;
+
+        size_t off = 0;
+        e.off_ple_conv  = off; off += a256(PleLayerState::CONV_ONE);
+        e.off_gdn_conv  = off; off += a256((size_t)Qwen38Config::NUM_GDN_LAYERS * GdnLayerState::CONV_ONE);
+        e.off_gdn_state = off; off += a256((size_t)Qwen38Config::NUM_GDN_LAYERS * GdnLayerState::STATE_ONE);
+        e.off_qsa_kv    = off; off += a256((size_t)Qwen38Config::NUM_QSA_LAYERS * qsa_one);
+        e.off_mtp_kv    = off; off += a256(mtp_kv_tot);
+        e.off_mtp_hc    = off; off += a256(mtp_hc_sz);
+        e.bytes         = (off + 4095ull) & ~4095ull;
+
+        while (cur_bytes_ + e.bytes > max_bytes_ && !entries_.empty()) {
+            if (entries_.back().gpu_buf) mm_buf_free(ctx_, entries_.back().gpu_buf);
+            cur_bytes_ -= entries_.back().bytes;
+            entries_.pop_back();
+        }
+        e.gpu_buf = mm_buf_alloc(ctx_, e.bytes);
+        if (!e.gpu_buf) return;
+        mm_residency_commit(ctx_);
+
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+        mm_enc_copy_buf(ctx_, snap_ple_conv.buf,  snap_ple_conv.offset,  e.gpu_buf, e.off_ple_conv,  PleLayerState::CONV_ONE);
+        mm_enc_copy_buf(ctx_, snap_gdn_conv.buf,  snap_gdn_conv.offset,  e.gpu_buf, e.off_gdn_conv,  (size_t)Qwen38Config::NUM_GDN_LAYERS * GdnLayerState::CONV_ONE);
+        mm_enc_copy_buf(ctx_, snap_gdn_state.buf, snap_gdn_state.offset, e.gpu_buf, e.off_gdn_state, (size_t)Qwen38Config::NUM_GDN_LAYERS * GdnLayerState::STATE_ONE);
+        for (uint32_t i = 0; i < Qwen38Config::NUM_QSA_LAYERS; ++i) {
+            size_t base = e.off_qsa_kv + (size_t)i * qsa_one;
+            mm_enc_copy_buf(ctx_, src.qsa[i].k_cache.buf,    src.qsa[i].k_cache.offset,    e.gpu_buf, base,                kv_b);
+            mm_enc_copy_buf(ctx_, src.qsa[i].v_cache.buf,    src.qsa[i].v_cache.offset,    e.gpu_buf, base + kv_b,         kv_b);
+            mm_enc_copy_buf(ctx_, src.qsa[i].idx_k_raw.buf,  src.qsa[i].idx_k_raw.offset,  e.gpu_buf, base + 2ull * kv_b,  raw_b);
+            if (comp_b > 0) {
+                mm_enc_copy_buf(ctx_, src.qsa[i].idx_k_comp.buf, src.qsa[i].idx_k_comp.offset, e.gpu_buf, base + 2ull * kv_b + raw_b, comp_b);
+            }
+        }
+        if (save_mtp) {
+            mm_enc_copy_buf(ctx_, src.mtp_qsa.k_cache.buf,    src.mtp_qsa.k_cache.offset,    e.gpu_buf, e.off_mtp_kv,                mkv_b);
+            mm_enc_copy_buf(ctx_, src.mtp_qsa.v_cache.buf,    src.mtp_qsa.v_cache.offset,    e.gpu_buf, e.off_mtp_kv + mkv_b,        mkv_b);
+            mm_enc_copy_buf(ctx_, src.mtp_qsa.idx_k_raw.buf,  src.mtp_qsa.idx_k_raw.offset,  e.gpu_buf, e.off_mtp_kv + 2ull * mkv_b, mraw_b);
+            if (mcmp_b > 0) {
+                mm_enc_copy_buf(ctx_, src.mtp_qsa.idx_k_comp.buf, src.mtp_qsa.idx_k_comp.offset, e.gpu_buf, e.off_mtp_kv + 2ull * mkv_b + mraw_b, mcmp_b);
+            }
+            mm_enc_copy_buf(ctx_, snap_mtp_hc.buf, snap_mtp_hc.offset, e.gpu_buf, e.off_mtp_hc, mtp_hc_sz);
+        }
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+
+        cur_bytes_ += e.bytes;
+        entries_.push_front(std::move(e));
+    }
+
 private:
     MMContext* ctx_ = nullptr;
     size_t max_bytes_;

@@ -195,9 +195,11 @@ int main(int argc, char** argv) {
         eng.set_use_prefix_cache(false);
         eng.set_use_pld(false);
 
-        std::vector<int32_t> p4k(4096), p16k(16144);
+        std::vector<int32_t> p4k(4096), p8k(8068), p16k(16144), p16k_div(16144);
         for (size_t i = 0; i < p4k.size(); ++i) p4k[i] = prompt[i % prompt.size()];
+        for (size_t i = 0; i < p8k.size(); ++i) p8k[i] = prompt[i % prompt.size()];
         for (size_t i = 0; i < p16k.size(); ++i) p16k[i] = prompt[i % prompt.size()];
+        for (size_t i = 0; i < p16k_div.size(); ++i) p16k_div[i] = 1000 + (int32_t)((i * 37u + (i >> 3) * 101u) % 50000u);
 
         // Warmup GPU clocks first so control #0 has zero cold-start skew!
         eng.prefill_slot(0, p4k.data(), (uint32_t)p4k.size(), greedy);
@@ -219,6 +221,9 @@ int main(int argc, char** argv) {
             eng.set_moe_sg8(false);
             eng.set_qsa_lean(0);
             eng.set_qsa_2tok_sp(true);
+            eng.set_q8_bk128(true);
+            eng.set_moe_bk128(false);
+            eng.set_max_chunk(8192u);
             eng.set_moe_atomic_f32(true);
             eng.set_hc_inj_1tg(true);
             eng.set_gdn_dv16(false);
@@ -229,24 +234,31 @@ int main(int argc, char** argv) {
             eng.set_moe_nax_min_b(48u);
             eng.set_nax16_min_b(17u);
         };
-        auto run_case = [&](const char* label, int32_t& out_tok4k, int32_t& out_tok16k, float& out_l4k, float& out_l16k, bool show_stage) {
+        auto run_case = [&](const char* label, bool show_stage) {
             int32_t t4 = eng.prefill_slot(0, p4k.data(), (uint32_t)p4k.size(), greedy);
             double ms4 = eng.stats().last_prefill_ms;
             float l4 = eng.last_logits()[t4];
+            int32_t t8 = eng.prefill_slot(0, p8k.data(), (uint32_t)p8k.size(), greedy);
+            double ms8 = eng.stats().last_prefill_ms;
+            (void)t8;
             int32_t t16 = eng.prefill_slot(0, p16k.data(), (uint32_t)p16k.size(), greedy);
             double ms16 = eng.stats().last_prefill_ms;
             float l16 = eng.last_logits()[t16];
-            out_tok4k = t4; out_tok16k = t16; out_l4k = l4; out_l16k = l16;
-            fprintf(stderr, "  %-24s | 4K: %7.1f ms (%6.1f tok/s) tok=%d(%.3f) | 16K: %7.1f ms (%6.1f tok/s) tok=%d(%.3f)\n",
-                    label, ms4, 4096.0 * 1000.0 / ms4, t4, l4, ms16, 16144.0 * 1000.0 / ms16, t16, l16);
+            int32_t td16 = eng.prefill_slot(0, p16k_div.data(), (uint32_t)p16k_div.size(), greedy);
+            double msd16 = eng.stats().last_prefill_ms;
+            float ld16 = eng.last_logits()[td16];
+            fprintf(stderr, "  %-24s | 4K:%6.1f (%6.1f) t=%d(%.2f) | 8K:%6.1f (%6.1f) | 16K:%6.1f (%6.1f) t=%d(%.2f) | 16Kdiv:%6.1f (%6.1f) t=%d(%.2f)\n",
+                    label, ms4, 4096.0 * 1000.0 / ms4, t4, l4,
+                    ms8, 8068.0 * 1000.0 / ms8,
+                    ms16, 16144.0 * 1000.0 / ms16, t16, l16,
+                    msd16, 16144.0 * 1000.0 / msd16, td16, ld16);
             if (show_stage) eng.profile_16k_stage_breakdown(4096u, 12288u);
         };
 
-        fprintf(stderr, "\n=== MOVE 37 R5 PREFILL VERIFICATION (4K & 16K COLD, EXACT PARITY) ===\n");
-        int32_t g4 = 0, g16 = 0;
-        float gl4 = 0, gl16 = 0;
-        reset_w1a();
-        run_case("r5_winner", g4, g16, gl4, gl16, true);
+        fprintf(stderr, "\n=== MOVE 37 R6 WAVE 4A PREFILL A/B (BK=128 Q4 MoE NAX) ===\n");
+        reset_w1a(); run_case("ctrl_w3c (q8_bk128)", false);
+        reset_w1a(); eng.set_moe_bk128(true); run_case("W4A: moe_bk128", true);
+        reset_w1a(); run_case("ctrl_w3c_end", false);
         return 0;
     }
 
