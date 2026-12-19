@@ -5,6 +5,7 @@ Never touched during decode or SSE streaming (0% CPU & 0 GIL during generation).
 import json
 import os
 import sys
+from collections import OrderedDict
 from pathlib import Path
 
 import jinja2
@@ -26,6 +27,43 @@ def main():
     env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=False, **kw)
     template = env.from_string(tpl_src)
 
+    # Exact + <|im_end|>\n Turn-Boundary LRU Tokenizer Cache (100% lossless; <|im_end|> is a special token!)
+    lru_exact: OrderedDict[str, list[int]] = OrderedDict()
+    lru_prefix: OrderedDict[str, list[int]] = OrderedDict()
+    LRU_CAP = 64
+
+    def encode_cached(text: str) -> list[int]:
+        hit = lru_exact.get(text)
+        if hit is not None:
+            lru_exact.move_to_end(text)
+            return hit
+        # Split on the turn boundary right BEFORE the final user turn (penultimate "<|im_end|>\n<|im_start|>")
+        # so shared system + prior turns hit 100% even when the user question changes!
+        sep = "<|im_end|>\n<|im_start|>"
+        sp_last = text.rfind(sep)
+        sp_prev = text.rfind(sep, 0, sp_last) if sp_last > 0 else -1
+        sp = sp_prev if sp_prev > 256 else sp_last
+        if sp > 256:
+            cut = sp + len("<|im_end|>\n")
+            pfx = text[:cut]
+            sfx = text[cut:]
+            phit = lru_prefix.get(pfx)
+            if phit is not None:
+                lru_prefix.move_to_end(pfx)
+                ids = phit + tok.encode(sfx, add_special_tokens=False).ids
+            else:
+                p_ids = tok.encode(pfx, add_special_tokens=False).ids
+                lru_prefix[pfx] = p_ids
+                if len(lru_prefix) > LRU_CAP:
+                    lru_prefix.popitem(last=False)
+                ids = p_ids + tok.encode(sfx, add_special_tokens=False).ids
+        else:
+            ids = tok.encode(text, add_special_tokens=False).ids
+        lru_exact[text] = ids
+        if len(lru_exact) > LRU_CAP:
+            lru_exact.popitem(last=False)
+        return ids
+
     sys.stdout.write("READY\n")
     sys.stdout.flush()
 
@@ -41,7 +79,7 @@ def main():
                 prompt = body.get("prompt", "")
                 if isinstance(prompt, list):
                     prompt = prompt[0] if prompt else ""
-                ids = tok.encode(str(prompt), add_special_tokens=False).ids
+                ids = encode_cached(str(prompt))
                 temp_raw = body.get("temperature")
                 temperature = float(0.0 if temp_raw is None else temp_raw)
                 top_p_raw = body.get("top_p")
@@ -143,7 +181,7 @@ def main():
                 reasoning_effort=reasoning_effort,
                 tools=tools,
             )
-            ids = tok.encode(rendered, add_special_tokens=False).ids
+            ids = encode_cached(rendered)
             out = {
                 "ids": ids,
                 "in_thinking": bool(enable_thinking),

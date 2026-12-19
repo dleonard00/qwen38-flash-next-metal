@@ -35,6 +35,15 @@ public:
 
     void attach_ctx(MMContext* ctx) { ctx_ = ctx; }
 
+    bool has_match(const int32_t* prompt, size_t len) const {
+        if (!ctx_ || len < 64u) return false;
+        for (const auto& e : entries_) {
+            size_t n = e.tokens.size();
+            if (n < len && std::memcmp(e.tokens.data(), prompt, n * sizeof(int32_t)) == 0) return true;
+        }
+        return false;
+    }
+
     void clear() {
         for (auto& e : entries_) {
             if (e.gpu_buf && ctx_) mm_buf_free(ctx_, e.gpu_buf);

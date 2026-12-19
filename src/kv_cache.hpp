@@ -124,55 +124,68 @@ struct KVCacheSlot {
     uint32_t mtp_pend_cnt = 0;
     uint32_t mtp_pend_start = 0;
     float    accept_ema = 0.78f;
+    float    cal_ema = 1.0f;
     bool     has_mtp = false;
+    bool     allocated = false;
 
     SampleParams        sp{};
     XorShift64          rng{42ull};
     PromptLookupDrafter pld;
 
-    void allocate(MetalArena& arena, uint32_t max_ctx_len, bool with_mtp) {
+    void allocate(MetalArena& gdn_arena, MetalArena& qsa_arena, uint32_t max_ctx_len, bool with_mtp) {
+        if (allocated) return;
         max_ctx = max_ctx_len;
         has_mtp = with_mtp;
         for (uint32_t i = 0; i < Qwen38Config::NUM_GDN_LAYERS; ++i) {
-            gdn[i].conv_ring  = arena.alloc((size_t)GdnLayerState::RING_SLOTS * GdnLayerState::CONV_ONE);
-            gdn[i].state_ring = arena.alloc((size_t)GdnLayerState::RING_SLOTS * GdnLayerState::STATE_ONE);
+            gdn[i].conv_ring  = gdn_arena.alloc((size_t)GdnLayerState::RING_SLOTS * GdnLayerState::CONV_ONE);
+            gdn[i].state_ring = gdn_arena.alloc((size_t)GdnLayerState::RING_SLOTS * GdnLayerState::STATE_ONE);
         }
-        ple.conv_ring = arena.alloc((size_t)PleLayerState::RING_SLOTS * PleLayerState::CONV_ONE);
+        ple.conv_ring = gdn_arena.alloc((size_t)PleLayerState::RING_SLOTS * PleLayerState::CONV_ONE);
 
         const size_t kv_bytes   = (size_t)max_ctx * Qwen38Config::QSA_KV_DIM * 2ull;
         const size_t raw_bytes  = (size_t)max_ctx * Qwen38Config::IDX_HD * 2ull;
         const size_t comp_bytes = (size_t)((max_ctx + 3u) / 4u + 64u) * Qwen38Config::IDX_HD * 2ull;
         for (uint32_t i = 0; i < Qwen38Config::NUM_QSA_LAYERS; ++i) {
-            qsa[i].k_cache    = arena.alloc(kv_bytes);
-            qsa[i].v_cache    = arena.alloc(kv_bytes);
-            qsa[i].idx_k_raw  = arena.alloc(raw_bytes);
-            qsa[i].idx_k_comp = arena.alloc(comp_bytes);
+            qsa[i].k_cache    = qsa_arena.alloc(kv_bytes);
+            qsa[i].v_cache    = qsa_arena.alloc(kv_bytes);
+            qsa[i].idx_k_raw  = qsa_arena.alloc(raw_bytes);
+            qsa[i].idx_k_comp = qsa_arena.alloc(comp_bytes);
         }
         if (with_mtp) {
-            mtp_qsa.k_cache    = arena.alloc(kv_bytes);
-            mtp_qsa.v_cache    = arena.alloc(kv_bytes);
-            mtp_qsa.idx_k_raw  = arena.alloc(raw_bytes);
-            mtp_qsa.idx_k_comp = arena.alloc(comp_bytes);
+            mtp_qsa.k_cache    = qsa_arena.alloc(kv_bytes);
+            mtp_qsa.v_cache    = qsa_arena.alloc(kv_bytes);
+            mtp_qsa.idx_k_raw  = qsa_arena.alloc(raw_bytes);
+            mtp_qsa.idx_k_comp = qsa_arena.alloc(comp_bytes);
         }
-        mtp_hc_save = arena.alloc((size_t)Qwen38Config::HC_H * 2ull);
-        mtp_pend_hc = arena.alloc(16ull * Qwen38Config::HC_H * 2ull);
-        mtp_pend_id = arena.alloc(16ull * sizeof(int32_t));
-        reset();
+        mtp_hc_save = gdn_arena.alloc((size_t)Qwen38Config::HC_H * 2ull);
+        mtp_pend_hc = gdn_arena.alloc(16ull * Qwen38Config::HC_H * 2ull);
+        mtp_pend_id = gdn_arena.alloc(16ull * sizeof(int32_t));
+        allocated = true;
+        reset_meta();
     }
 
-    void reset() {
+    // Zero-CPU-memset metadata reset (GPU zero_u32 handles state_ring/conv_ring at 990 GB/s dual-die!)
+    void reset_meta() {
         seq_len = 0;
         mtp_pos = 0;
         mtp_pend_cnt = 0;
         mtp_pend_start = 0;
         accept_ema = 0.78f;
+        cal_ema = 1.0f;
         pld.reset();
         ple.cur = 0;
         ple.prev_ids[0] = Qwen38Config::EOS_PLE;
         ple.prev_ids[1] = Qwen38Config::EOS_PLE;
-        std::memset(ple.conv_ptr(0), 0, PleLayerState::CONV_ONE);
         for (uint32_t i = 0; i < Qwen38Config::NUM_GDN_LAYERS; ++i) {
             gdn[i].cur = 0;
+        }
+    }
+
+    void reset() {
+        reset_meta();
+        if (!allocated) return;
+        std::memset(ple.conv_ptr(0), 0, PleLayerState::CONV_ONE);
+        for (uint32_t i = 0; i < Qwen38Config::NUM_GDN_LAYERS; ++i) {
             std::memset(gdn[i].conv_ptr(0),  0, GdnLayerState::CONV_ONE);
             std::memset(gdn[i].state_ptr(0), 0, GdnLayerState::STATE_ONE);
         }

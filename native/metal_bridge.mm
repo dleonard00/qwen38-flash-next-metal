@@ -67,6 +67,7 @@ struct MMContext {
     MMBuffer* const_buf;
     size_t const_offset;
     bool residency_dirty;
+    id<NSObject> activity_token;
 };
 
 extern "C" {
@@ -173,6 +174,9 @@ MMContext* mm_init(const char* metallib_path) {
         ctx->const_buf = nullptr;
         ctx->const_offset = 0;
         ctx->residency_dirty = false;
+        ctx->activity_token = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
+                              reason:@"qwen38-flash-next-metal GPU inference"];
 
         ctx->const_buf = mm_buf_alloc(ctx, CONST_RING_SIZE);
         if (!ctx->const_buf) {
@@ -227,6 +231,10 @@ void mm_destroy(MMContext* ctx) {
     if (!ctx) return;
     @autoreleasepool {
         mm_residency_release(ctx);
+        if (ctx->activity_token) {
+            [[NSProcessInfo processInfo] endActivity:ctx->activity_token];
+            ctx->activity_token = nil;
+        }
         if (ctx->const_buf) {
             ctx->const_buf->buf = nil;
             delete ctx->const_buf;
@@ -577,8 +585,8 @@ void mm_enc_set_tg_mem(MMContext* ctx, size_t bytes, uint32_t index) {
 
 void mm_enc_barrier(MMContext* ctx) {
     if (!ctx || !ctx->encoder) return;
-    [ctx->encoder barrierAfterEncoderStages:MTLStageDispatch
-                        beforeEncoderStages:MTLStageDispatch
+    [ctx->encoder barrierAfterEncoderStages:(MTLStageDispatch | MTLStageBlit)
+                        beforeEncoderStages:(MTLStageDispatch | MTLStageBlit)
                           visibilityOptions:MTL4VisibilityOptionDevice];
 }
 

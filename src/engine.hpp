@@ -78,8 +78,8 @@ struct Top2Out               { int32_t id1, id2; float p1, p2; };
 
 class Qwen38Engine {
 public:
-    static constexpr uint32_t MAX_SLOTS = 8;
-    static constexpr uint32_t MAX_CHUNK = 4096;
+    static constexpr uint32_t MAX_SLOTS = 16;
+    static constexpr uint32_t MAX_CHUNK = 4160;
 
     Qwen38Engine() = default;
     ~Qwen38Engine() { destroy(); }
@@ -99,16 +99,16 @@ public:
         arena_ = new MetalArena(ctx_, MetalArena::SLAB_SIZE, 71296ull << 20);
         if (!w_.load(model_dir, *arena_, ctx_, p_first_touch_, enable_mtp)) return false;
 
-        size_t kv_hint = (size_t)num_slots_ * (1504ull << 20);
-        kv_arena_ = new MetalArena(ctx_, 2ull << 30, kv_hint);
-        for (uint32_t i = 0; i < num_slots_; ++i) {
-            slots_[i].allocate(*kv_arena_, max_ctx_, w_.mtp.loaded);
-        }
+        // Split Lazy KV Arenas: allocate slot 0 eagerly (GPU-zeroed dual-die) & slots 1..MAX_SLOTS-1 lazily on demand!
+        gdn_arena_    = new MetalArena(ctx_, 1ull << 30, 0);
+        qsa_kv_arena_ = new MetalArena(ctx_, 1ull << 30, 0);
+        slots_[0].allocate(*gdn_arena_, *qsa_kv_arena_, max_ctx_, w_.mtp.loaded);
 
-        scratch_arena_ = new MetalArena(ctx_, 1ull << 30, 1344ull << 20);
+        scratch_arena_ = new MetalArena(ctx_, 1ull << 30, 1472ull << 20);
         alloc_scratch();
         prefix_cache_.attach_ctx(ctx_);
         mm_residency_commit(ctx_);
+        { int s0 = 0; zero_slots_gpu(&s0, 1u); }
 
         if (const char* e = std::getenv("QWEN38_Q8_M128")) q8_m128_ = (std::atoi(e) != 0);
         if (const char* e = std::getenv("QWEN38_NAX16_MINB")) nax16_min_b_ = (uint32_t)std::clamp(std::atoi(e), 4, 17);
@@ -131,18 +131,26 @@ public:
         if (const char* e = std::getenv("QWEN38_MOE_ATOMIC")) moe_atomic_f32_ = (std::atoi(e) != 0);
         if (const char* e = std::getenv("QWEN38_HC_INJ_1TG")) hc_inj_1tg_ = (std::atoi(e) != 0);
         if (const char* e = std::getenv("QWEN38_GDN_DV16")) gdn_dv16_ = (std::atoi(e) != 0);
+        if (const char* e = std::getenv("QWEN38_Q8_SB8")) q8_sb8_ = (std::atoi(e) != 0);
+        if (const char* e = std::getenv("QWEN38_HC_SB8")) hc_sb8_ = (std::atoi(e) != 0);
+        if (const char* e = std::getenv("QWEN38_GDN_WY_V2")) gdn_wy_v2_ = (std::atoi(e) != 0);
+        if (const char* e = std::getenv("QWEN38_HC_NAX_MINB")) hc_nax_min_b_ = (uint32_t)std::clamp(std::atoi(e), 8, 65);
+        if (const char* e = std::getenv("QWEN38_MOE_NAX_MINB")) moe_nax_min_b_ = (uint32_t)std::clamp(std::atoi(e), 32, 128);
+        if (const char* e = std::getenv("QWEN38_HETERO_BATCH")) hetero_batch_ = (std::atoi(e) != 0);
+        if (const char* e = std::getenv("QWEN38_HETERO_MAX_B")) hetero_max_b_ = (uint32_t)std::clamp(std::atoi(e), 16, 64);
 
         auto t1 = std::chrono::steady_clock::now();
         stats_.load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        fprintf(stderr, "[engine] Ready in %.2f ms (weights=%.2f/%.2f GiB, kv=%.2f/%.2f GiB, scratch=%.2f/%.2f GiB, slots=%u, mtp=%d, draft_q4=%d)\n",
+        fprintf(stderr, "[engine] Ready in %.2f ms (weights=%.2f/%.2f GiB, kv_init=%.2f/%.2f GiB [lazy %u slots], scratch=%.2f/%.2f GiB, mtp=%d, draft_q4=%d, hetero=%d)\n",
                 stats_.load_ms,
                 (double)arena_->total_bytes() / (1024.0 * 1024.0 * 1024.0),
                 (double)arena_->total_slab_bytes() / (1024.0 * 1024.0 * 1024.0),
-                (double)kv_arena_->total_bytes() / (1024.0 * 1024.0 * 1024.0),
-                (double)kv_arena_->total_slab_bytes() / (1024.0 * 1024.0 * 1024.0),
+                (double)(gdn_arena_->total_bytes() + qsa_kv_arena_->total_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                (double)(gdn_arena_->total_slab_bytes() + qsa_kv_arena_->total_slab_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                num_slots_,
                 (double)scratch_arena_->total_bytes() / (1024.0 * 1024.0 * 1024.0),
                 (double)scratch_arena_->total_slab_bytes() / (1024.0 * 1024.0 * 1024.0),
-                num_slots_, w_.mtp.loaded ? 1 : 0, w_.has_draft_q4 ? 1 : 0);
+                w_.mtp.loaded ? 1 : 0, w_.has_draft_q4 ? 1 : 0, hetero_batch_ ? 1 : 0);
         return true;
     }
 
@@ -151,7 +159,8 @@ public:
         prefix_cache_.clear();
         if (at_) { mm_argtable_destroy(at_); at_ = nullptr; }
         delete scratch_arena_; scratch_arena_ = nullptr;
-        delete kv_arena_;      kv_arena_ = nullptr;
+        delete qsa_kv_arena_;  qsa_kv_arena_ = nullptr;
+        delete gdn_arena_;     gdn_arena_ = nullptr;
         delete arena_;         arena_ = nullptr;
         if (ctx_) { mm_destroy(ctx_); ctx_ = nullptr; }
     }
@@ -182,6 +191,17 @@ public:
     void set_moe_atomic_f32(bool v)    { moe_atomic_f32_ = v; }
     void set_hc_inj_1tg(bool v)        { hc_inj_1tg_ = v; }
     void set_gdn_dv16(bool v)          { gdn_dv16_ = v; }
+    void set_q8_sb8(bool v)            { q8_sb8_ = v; }
+    void set_hc_sb8(bool v)            { hc_sb8_ = v; }
+    void set_gdn_wy_v2(bool v)         { gdn_wy_v2_ = v; }
+    void set_hc_nax_min_b(uint32_t v)  { hc_nax_min_b_ = v; }
+    void set_moe_nax_min_b(uint32_t v) { moe_nax_min_b_ = v; }
+    void set_nax16_min_b(uint32_t v)   { nax16_min_b_ = v; }
+    void set_hetero_batch(bool v)      { hetero_batch_ = v; }
+    void set_hetero_max_b(uint32_t v)  { hetero_max_b_ = std::clamp(v, 16u, 64u); }
+    bool has_prefix_match(const int32_t* ids, size_t n) const {
+        return use_prefix_cache_ && prefix_cache_.has_match(ids, n);
+    }
     void clear_prefix_cache()          { prefix_cache_.clear(); }
     KVCacheSlot& slot(int id)          { return slots_[id]; }
     const EngineStats& stats() const   { return stats_; }
@@ -195,12 +215,48 @@ public:
         return d.sample(rng);
     }
 
+    void ensure_slot_allocated(int slot_id) {
+        if (slot_id < 0 || (uint32_t)slot_id >= MAX_SLOTS) return;
+        if (!slots_[slot_id].allocated) {
+            slots_[slot_id].allocate(*gdn_arena_, *qsa_kv_arena_, max_ctx_, w_.mtp.loaded);
+            mm_residency_commit(ctx_);
+        }
+    }
+
+    // Dual-die GPU zeroing of GDN state_ring[0] + conv_ring[0] + PLE conv_ring[0] (0.15 ms @ 990 GB/s vs ~12 ms CPU memset!)
+    void zero_slots_gpu(const int* sids, uint32_t n) {
+        if (n == 0u) return;
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+        mm_enc_set_pipeline(ctx_, p_zero_u32_);
+        auto enc_z = [&](uint64_t addr, size_t bytes) {
+            uint64_t cnt = bytes >> 4; // zero_u32 writes uint4 (16 bytes) per element!
+            uint64_t pa = mm_push_constants(ctx_, &cnt, sizeof(cnt));
+            mm_argtable_set_addr(at_, 0, addr);
+            mm_argtable_set_addr(at_, 1, pa);
+            mm_enc_set_argtable(ctx_, at_);
+            uint32_t tgs = (uint32_t)std::min<uint64_t>(4096ull, (cnt + 255ull) >> 8);
+            mm_enc_dispatch_tg(ctx_, std::max(1u, tgs), 1, 1, 256, 1, 1);
+        };
+        for (uint32_t s = 0; s < n; ++s) {
+            KVCacheSlot& kv = slots_[sids[s]];
+            enc_z(kv.ple.conv_ring.gpu_addr, PleLayerState::CONV_ONE);
+            for (uint32_t i = 0; i < Qwen38Config::NUM_GDN_LAYERS; ++i) {
+                enc_z(kv.gdn[i].conv_ring.gpu_addr,  GdnLayerState::CONV_ONE);
+                enc_z(kv.gdn[i].state_ring.gpu_addr, GdnLayerState::STATE_ONE);
+            }
+        }
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+    }
+
     // Prefill prompt into `slot_id` and return first generated token!
     int32_t prefill_slot(int slot_id, const int32_t* prompt_ids, uint32_t n_tokens,
                          const SampleParams& sp, uint64_t seed = 42ull) {
         auto t0 = std::chrono::steady_clock::now();
+        ensure_slot_allocated(slot_id);
         KVCacheSlot& kv = slots_[slot_id];
-        kv.reset();
+        kv.reset_meta();
         kv.sp = sp;
         kv.rng = XorShift64(seed);
         if (use_pld_) kv.pld.ingest(prompt_ids, n_tokens);
@@ -210,12 +266,35 @@ public:
         if (use_prefix_cache_ && n_tokens >= 64u) {
             cached = prefix_cache_.restore_longest(pvec, kv);
         }
+        if (cached == 0u) {
+            zero_slots_gpu(&slot_id, 1u);
+        }
         uint32_t rem = n_tokens - cached;
         uint32_t cur = cached;
 
-        // 32-token aligned auto prefix snapshot (40..71 tokens before end) so 4K aligns to 4096 & 16K suffix hits B<=48 fast path!
-        const uint32_t auto_snap_pos = (use_prefix_cache_ && n_tokens >= 512u && cached + 96u < n_tokens)
-                                       ? (((n_tokens - 40u) / 32u) * 32u) : 0u;
+        // Turn-boundary auto prefix snapshot: snap right after the PENULTIMATE `<|im_end|>\n` (end of system/prior turn,
+        // skipping the trailing user-turn `<|im_end|>` right before `<|im_start|>assistant`!) so `sys + new Q` warm requests
+        // get ~99.5% prefix cache hit (~35-45 ms TTFT!) and 4K cold fits in 1 main chunk (MAX_CHUNK=4160)!
+        uint32_t auto_snap_pos = 0u;
+        if (use_prefix_cache_ && n_tokens >= 512u && cached + 96u < n_tokens) {
+            uint32_t lo = std::max(cached + 64u, (n_tokens > 256u) ? (n_tokens - 256u) : 64u);
+            uint32_t hi = (n_tokens > 4u) ? (n_tokens - 4u) : 0u;
+            int seen_im_end = 0;
+            for (uint32_t j = hi; j > lo; --j) {
+                if (prompt_ids[j] == Qwen38Config::EOS_IM_END) {
+                    seen_im_end++;
+                    if (seen_im_end < 2) continue; // skip the final user-turn <|im_end|> right before assistant!
+                    uint32_t cand = (j + 1u < n_tokens && prompt_ids[j + 1u] == 198) ? (j + 2u) : (j + 1u);
+                    if (cand > cached + 32u && cand + 4u <= n_tokens) {
+                        auto_snap_pos = cand;
+                        break;
+                    }
+                }
+            }
+            if (auto_snap_pos == 0u) {
+                auto_snap_pos = ((n_tokens - 32u) / 32u) * 32u;
+            }
+        }
 
         while (rem > 0u) {
             uint32_t c = std::min(rem, MAX_CHUNK);
@@ -245,6 +324,200 @@ public:
         stats_.last_cached_tokens = cached;
         stats_.total_tokens += 1;
         return first_tok;
+    }
+
+    // Move 37 R5: Batched Multi-Slot Cold Prefill (`n_slots >= 2`, `lens[si] >= 2`, `sum(lens) <= 2048`)!
+    // Shares ALL 48 layers' Q8/Q4 weights across all concurrent prompts in ONE GPU command buffer (100% bit-exact vs prefill_slot!)
+    void prefill_batch_cold(const int* sids, const int32_t* const* ptrs, const uint32_t* lens,
+                            const SampleParams* sps, const uint64_t* seeds, uint32_t n_slots, int32_t* first_toks) {
+        if (n_slots == 0u) return;
+        if (n_slots == 1u) {
+            first_toks[0] = prefill_slot(sids[0], ptrs[0], lens[0], sps[0], seeds[0]);
+            return;
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        uint32_t row_off[MAX_SLOTS], n_tok[MAX_SLOTS];
+        uint32_t B_tot = 0u;
+        bool all_greedy = true;
+        for (uint32_t si = 0; si < n_slots; ++si) {
+            ensure_slot_allocated(sids[si]);
+            KVCacheSlot& kv = slots_[sids[si]];
+            kv.reset_meta();
+            kv.sp = sps[si];
+            kv.rng = XorShift64(seeds[si]);
+            if (kv.sp.temperature > 1e-6f) all_greedy = false;
+            if (use_pld_) kv.pld.ingest(ptrs[si], lens[si]);
+            row_off[si] = B_tot;
+            n_tok[si] = lens[si];
+            B_tot += lens[si];
+        }
+        zero_slots_gpu(sids, n_slots);
+
+        int32_t* id_dst = (int32_t*)s_ids_.cpu_ptr;
+        for (uint32_t si = 0; si < n_slots; ++si) {
+            KVCacheSlot& kv = slots_[sids[si]];
+            std::memcpy(id_dst + row_off[si], ptrs[si], n_tok[si] * sizeof(int32_t));
+            if (w_.ple.loaded) {
+                w_.ple.lookup_batch(ptrs[si], n_tok[si], kv.ple.prev_ids,
+                                    (uint16_t*)s_ple_emb_.cpu_ptr + (size_t)row_off[si] * Qwen38Config::H,
+                                    kv.ple.prev_ids);
+            }
+        }
+
+        uint32_t start_pos[MAX_SLOTS];
+        for (uint32_t si = 0; si < n_slots; ++si) start_pos[si] = 0u;
+
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+        encode_embed(s_ids_.gpu_addr, s_hc_.gpu_addr, B_tot, 4u);
+        mm_enc_barrier(ctx_);
+
+        int pending_inject_mode = 0;
+        for (uint32_t i = 0; i < Qwen38Config::NUM_LAYERS; ++i) {
+            if (i == Qwen38Config::PLE_LAYER_IDX && w_.ple.loaded) {
+                if (pending_inject_mode == 1) { encode_hc_inject(B_tot); pending_inject_mode = 0; }
+                encode_q8_linear(s_ple_emb_.gpu_addr, w_.ple.key_proj,   s_hc_norm_.gpu_addr, B_tot, Qwen38Config::HC_H, Qwen38Config::H, 0u);
+                encode_q8_linear(s_ple_emb_.gpu_addr, w_.ple.value_proj, s_x_.gpu_addr,       B_tot, Qwen38Config::H,    Qwen38Config::H, 0u);
+                mm_enc_barrier(ctx_);
+                uint64_t pa = mm_push_constants(ctx_, &B_tot, sizeof(B_tot));
+                mm_enc_set_pipeline(ctx_, p_ple_gate_);
+                mm_argtable_set_addr(at_, 0, s_hc_norm_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, s_x_.gpu_addr);
+                mm_argtable_set_addr(at_, 2, s_hc_.gpu_addr);
+                mm_argtable_set_addr(at_, 3, w_.ple.norm_key.gpu_addr);
+                mm_argtable_set_addr(at_, 4, w_.ple.norm_query.gpu_addr);
+                mm_argtable_set_addr(at_, 5, w_.ple.norm_conv.gpu_addr);
+                mm_argtable_set_addr(at_, 6, s_hc_up_.gpu_addr);
+                mm_argtable_set_addr(at_, 7, s_gdn_conv_.gpu_addr);
+                mm_argtable_set_addr(at_, 8, pa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, 4, B_tot, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+                mm_enc_set_pipeline(ctx_, p_ple_conv_);
+                for (uint32_t si = 0; si < n_slots; ++si) {
+                    KVCacheSlot& kv = slots_[sids[si]];
+                    uint64_t roff = (uint64_t)row_off[si] * Qwen38Config::HC_H * 2ull;
+                    PleConvParams cp{n_tok[si], Qwen38Config::HC_H, (uint32_t)kv.ple.cur, PleLayerState::RING_SLOTS, 0u, 0u};
+                    uint64_t cpa = mm_push_constants(ctx_, &cp, sizeof(cp));
+                    mm_argtable_set_addr(at_, 0, s_hc_up_.gpu_addr + roff);
+                    mm_argtable_set_addr(at_, 1, s_gdn_conv_.gpu_addr + roff);
+                    mm_argtable_set_addr(at_, 2, w_.ple.conv1d.gpu_addr);
+                    mm_argtable_set_addr(at_, 3, kv.ple.conv_ring.gpu_addr);
+                    mm_argtable_set_addr(at_, 4, s_hc_.gpu_addr + roff);
+                    mm_argtable_set_addr(at_, 5, cpa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, Qwen38Config::HC_H / 64u, 1, 1, 64, 1, 1);
+                }
+                mm_enc_barrier(ctx_);
+            }
+            const auto& L = w_.layers[i];
+            encode_hc_read(L.attn_hc, B_tot, true, 0, pending_inject_mode);
+            if (!L.is_full) {
+                encode_q8_linear(s_x_.gpu_addr, L.gdn.in_proj_fused, s_attn_fused_.gpu_addr, B_tot, Qwen38Config::GDN_FUSED_DIM, Qwen38Config::H, 0u);
+                mm_enc_barrier(ctx_);
+                encode_gdn_slots_batched(i, sids, row_off, n_tok, n_slots, false);
+                mm_enc_barrier(ctx_);
+                GdnNormParams np{B_tot, Qwen38Config::GDN_NV, Qwen38Config::GDN_DV, Qwen38Config::GDN_FUSED_DIM, Qwen38Config::GDN_QKV_DIM, Qwen38Config::RMS_EPS};
+                uint64_t npa = mm_push_constants(ctx_, &np, sizeof(np));
+                mm_enc_set_pipeline(ctx_, gdn_norm_v4_ ? p_gdn_norm_v4_ : p_gdn_norm_);
+                mm_argtable_set_addr(at_, 0, s_attn_out_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, s_attn_fused_.gpu_addr);
+                mm_argtable_set_addr(at_, 2, L.gdn.norm.gpu_addr);
+                mm_argtable_set_addr(at_, 3, npa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, gdn_norm_v4_ ? (Qwen38Config::GDN_NV / 4u) : Qwen38Config::GDN_NV, B_tot, 1, 128, 1, 1);
+                mm_enc_barrier(ctx_);
+                encode_q8_linear(s_attn_out_.gpu_addr, L.gdn.out_proj, s_blk_out_.gpu_addr, B_tot, Qwen38Config::H, Qwen38Config::GDN_V_DIM, 0u);
+                mm_enc_barrier(ctx_);
+            } else {
+                encode_q8_linear(s_x_.gpu_addr, L.qsa.qkv_idx_fused, s_attn_fused_.gpu_addr, B_tot, Qwen38Config::QSA_FUSED_DIM, Qwen38Config::H, 0u);
+                mm_enc_barrier(ctx_);
+                encode_qsa_slots_batched(L.qsa, (uint32_t)L.qsa_idx, false, sids, start_pos, row_off, n_tok, n_slots);
+                mm_enc_barrier(ctx_);
+                encode_q8_linear(s_attn_out_.gpu_addr, L.qsa.o_proj, s_blk_out_.gpu_addr, B_tot, Qwen38Config::H, Qwen38Config::QSA_OUT_DIM, 0u);
+                mm_enc_barrier(ctx_);
+            }
+            encode_hc_read(L.mlp_hc, B_tot, true, 0, 1);
+            bool is_last_layer = (i == Qwen38Config::NUM_LAYERS - 1u);
+            bool next_can_fuse_moe = (B_tot >= 2u && B_tot < moe_nax_min_b_ && (B_tot <= 48u || prefill_fuse_moe_)) && !(i == 0u && w_.ple.loaded) && !is_last_layer;
+            bool next_can_fuse_f32 = (B_tot >= 256u && B_tot >= moe_nax_min_b_ && moe_atomic_f32_ && !next_can_fuse_moe) && !(i == 0u && w_.ple.loaded) && !is_last_layer;
+            encode_moe(L.moe, B_tot, next_can_fuse_moe, next_can_fuse_f32);
+            pending_inject_mode = next_can_fuse_moe ? 2 : (next_can_fuse_f32 ? 3 : 1);
+        }
+        if (pending_inject_mode == 1) encode_hc_inject(B_tot);
+
+        // Gather ONLY the last token's 4-stream HC per slot into s_mtp_hc_[0..n_slots-1] -> n_slots LM head (not B_tot!)
+        const size_t hc_bytes = (size_t)Qwen38Config::HC_H * 2ull;
+        for (uint32_t si = 0; si < n_slots; ++si) {
+            size_t src_off = s_hc_.offset + (size_t)(row_off[si] + n_tok[si] - 1u) * hc_bytes;
+            size_t dst_off = s_mtp_hc_.offset + (size_t)si * hc_bytes;
+            mm_enc_copy_buf(ctx_, s_hc_.buf, src_off, s_mtp_hc_.buf, dst_off, hc_bytes);
+        }
+        mm_enc_barrier(ctx_);
+        encode_hc_read(w_.final_hc, n_slots, false, s_mtp_hc_.gpu_addr, 0);
+        encode_q8_linear(s_x_.gpu_addr, w_.lm_head, s_logits_.gpu_addr, n_slots, Qwen38Config::VOCAB_SIZE, Qwen38Config::H, 1u);
+        mm_enc_barrier(ctx_);
+        if (all_greedy) {
+            encode_argmax(s_logits_.gpu_addr, s_arg_out_.gpu_addr, n_slots);
+        } else {
+            float max_delta = 18.0f;
+            for (uint32_t si = 0; si < n_slots; ++si) {
+                const auto& sp = slots_[sids[si]].sp;
+                float log_mp = (sp.min_p > 0.0f) ? std::log(sp.min_p) : -18.0f;
+                float d = std::min(18.0f, -log_mp) * std::max(0.05f, sp.temperature);
+                if (si == 0 || d > max_delta) max_delta = d;
+            }
+            encode_cand_filter(s_logits_.gpu_addr, n_slots, Qwen38Config::VOCAB_SIZE, 0u, max_delta);
+            ArgmaxParams ap{n_slots, Qwen38Config::VOCAB_SIZE, 256u, 0u};
+            uint64_t apa = mm_push_constants(ctx_, &ap, sizeof(ap));
+            mm_enc_set_pipeline(ctx_, p_argmax2_);
+            mm_argtable_set_addr(at_, 0, s_arg_val_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, s_arg_idx_.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_arg_out_.gpu_addr);
+            mm_argtable_set_addr(at_, 3, apa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, n_slots, 1, 1, 256, 1, 1);
+        }
+
+        if (w_.mtp.loaded) {
+            mm_enc_barrier(ctx_);
+            for (uint32_t si = 0; si < n_slots; ++si) {
+                if (n_tok[si] >= 2u) {
+                    encode_mtp_kv_prefill(slots_[sids[si]],
+                                          s_hc_.gpu_addr + (uint64_t)row_off[si] * hc_bytes,
+                                          s_ids_.gpu_addr + (uint64_t)(row_off[si] + 1u) * sizeof(int32_t),
+                                          0u, n_tok[si] - 1u);
+                    if (si + 1u < n_slots) mm_enc_barrier(ctx_);
+                }
+            }
+        }
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+
+        const int32_t* arg = (const int32_t*)s_arg_out_.cpu_ptr;
+        SparseDist p_dist;
+        for (uint32_t si = 0; si < n_slots; ++si) {
+            KVCacheSlot& kv = slots_[sids[si]];
+            if (w_.mtp.loaded) {
+                std::memcpy(kv.mtp_hc_save.cpu_ptr, (uint8_t*)s_hc_.cpu_ptr + (size_t)(row_off[si] + n_tok[si] - 1u) * hc_bytes, hc_bytes);
+                if (n_tok[si] >= 2u) kv.mtp_pos = n_tok[si] - 1u;
+            }
+            kv.seq_len = n_tok[si];
+            int32_t tok;
+            if (kv.sp.temperature <= 1e-6f) {
+                tok = arg[si];
+            } else {
+                build_dist_from_gpu_cands(si, kv.sp, p_dist);
+                tok = p_dist.sample(kv.rng);
+            }
+            first_toks[si] = tok;
+            if (use_pld_) kv.pld.push(tok);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        stats_.last_prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        stats_.last_prefill_tokens = B_tot;
+        stats_.last_cached_tokens = 0u;
+        stats_.total_tokens += n_slots;
     }
 
     // Pure AR 1-token decode step (for exact parity check & mtp_depth=0)
@@ -484,7 +757,10 @@ public:
             }
         }
 
-        if (use_pld_) { for (int i = 0; i < n_emitted; ++i) kv.pld.push(out_toks[i]); }
+        if (use_pld_) {
+            if (used_pld) kv.pld.on_result(n_draft, n_acc);
+            for (int i = 0; i < n_emitted; ++i) kv.pld.push(out_toks[i]);
+        }
         if (used_pld) { stats_.pld_proposed += (uint64_t)n_draft; stats_.pld_accepted += (uint64_t)n_acc; }
         else          { stats_.mtp_proposed += (uint64_t)(used_tree ? 2 : n_draft); stats_.mtp_accepted += (uint64_t)n_acc; }
         stats_.total_steps += 1;
@@ -637,9 +913,10 @@ public:
         step_batch_k_mtp(reqs, n_slots, batch_mtp_k_, outs);
     }
 
-    // Move 37 P8: True Ragged R* Batched MTP Speculative Decode across `n_slots` concurrent streams!
-    // Each stream gets its own adaptive draft depth k_i in 0..max_k (capped by rem_tokens & accept_ema).
-    // 100% lossless greedy + exact Leviathan-Chen T>0!
+    // Move 37 R5: Heterogeneous Per-Stream Marginal-Gain Bayes Packing (`hetero_batch_=true`) + Ragged R* Batched MTP!
+    // Drafts up to `max_k` steps per stream (with exact GPU Top2 softmax p1 for greedy, or exact SparseDist p for T>0),
+    // ranks all (stream, depth) candidates by calibrated marginal gain `prod_{j<=k} cal[i]*p[i][j]`, and greedily packs
+    // `k_slot[i] in 0..max_k` maximizing `E[emitted] / (T_draft + T_ver(B_tot))`! 100% lossless greedy & Leviathan-Chen T>0!
     void step_batch_ragged_mtp(const BatchSlotReq* reqs, uint32_t n_slots, int max_k, BatchSlotOut* outs) {
         if (n_slots == 0u) return;
         max_k = std::clamp(max_k, 0, 3);
@@ -647,12 +924,10 @@ public:
 
         int sids[MAX_SLOTS];
         int32_t anchors[MAX_SLOTS];
-        int k_slot[MAX_SLOTS];
-        uint32_t n_tok[MAX_SLOTS], row_off[MAX_SLOTS];
-        int hi_k = 0;
-        bool uniform = true;
+        int k_cap[MAX_SLOTS];
         bool all_greedy = true;
-        uint32_t B_tot = 0u;
+        bool explicit_k = false;
+        int hi_cap = 0;
 
         for (uint32_t i = 0; i < n_slots; ++i) {
             sids[i] = reqs[i].slot_id;
@@ -662,37 +937,136 @@ public:
             int ki = max_k;
             if (reqs[i].k_draft >= 0) {
                 ki = std::clamp(reqs[i].k_draft, 0, max_k);
-            } else if (kv.accept_ema >= 0.42f) {
-                ki = max_k;              // K=3 aligns B=16 (c4) / B=32 (c8) on NAX BM=32 & cuts tail drain
-            } else if (kv.accept_ema >= 0.22f) {
-                ki = std::min(max_k, 2);
-            } else {
-                ki = std::min(max_k, 1);
+                explicit_k = true;
             }
             if (reqs[i].rem_tokens > 0) ki = std::min(ki, std::max(0, reqs[i].rem_tokens - 1));
-            k_slot[i] = ki;
-            n_tok[i] = (uint32_t)(ki + 1);
-            row_off[i] = B_tot;
-            B_tot += n_tok[i];
-            if (ki > hi_k) hi_k = ki;
-            if (i > 0u && ki != k_slot[0]) uniform = false;
+            k_cap[i] = ki;
+            if (ki > hi_cap) hi_cap = ki;
         }
-        if (hi_k == 0) { step_batch_ar(reqs, n_slots, outs); return; }
-        if (uniform) {
-            step_batch_k_mtp(reqs, n_slots, k_slot[0], outs);
+        if (hi_cap == 0) { step_batch_ar(reqs, n_slots, outs); return; }
+
+        int k_slot[MAX_SLOTS];
+        uint32_t n_tok[MAX_SLOTS], row_off[MAX_SLOTS];
+        uint32_t B_tot = 0u;
+        int hi_k = hi_cap;
+        int32_t drafts[MAX_SLOTS * 3];
+        float   draft_p[MAX_SLOTS * 3];
+        std::vector<SparseDist> draft_dists;
+
+        if (!hetero_batch_ || explicit_k) {
+            // Classic EMA / explicit k_draft mode (used for Uniform vs Hetero A/B and exact logit parity test!)
+            bool uniform = true;
+            hi_k = 0;
             for (uint32_t i = 0; i < n_slots; ++i) {
                 KVCacheSlot& kv = slots_[sids[i]];
-                int n_acc = std::max(0, outs[i].n_emitted - 1);
-                kv.accept_ema = 0.80f * kv.accept_ema + 0.20f * ((float)n_acc / (float)std::max(1, k_slot[i]));
+                int ki = k_cap[i];
+                if (!explicit_k) {
+                    if (kv.accept_ema >= 0.42f)      ki = std::min(ki, max_k);
+                    else if (kv.accept_ema >= 0.22f) ki = std::min(ki, 2);
+                    else                             ki = std::min(ki, 1);
+                }
+                k_slot[i] = ki;
+                n_tok[i] = (uint32_t)(ki + 1);
+                row_off[i] = B_tot;
+                B_tot += n_tok[i];
+                if (ki > hi_k) hi_k = ki;
+                if (i > 0u && ki != k_slot[0]) uniform = false;
             }
-            return;
-        }
+            if (hi_k == 0) { step_batch_ar(reqs, n_slots, outs); return; }
+            if (uniform && B_tot <= 64u) {
+                step_batch_k_mtp(reqs, n_slots, k_slot[0], outs);
+                for (uint32_t i = 0; i < n_slots; ++i) {
+                    KVCacheSlot& kv = slots_[sids[i]];
+                    int n_acc = std::max(0, outs[i].n_emitted - 1);
+                    kv.accept_ema = 0.80f * kv.accept_ema + 0.20f * ((float)n_acc / (float)std::max(1, k_slot[i]));
+                }
+                return;
+            }
+            if (!all_greedy) draft_dists.resize((size_t)n_slots * (size_t)hi_k);
+            run_mtp_draft_batch_k(sids, anchors, n_slots, hi_k, drafts, all_greedy ? nullptr : draft_dists.data(), nullptr);
+        } else {
+            // Move 37 Heterogeneous Per-Stream Marginal-Gain Bayes Packing!
+            // 1. Draft `hi_k` steps across all active streams (recording exact GPU Top2 p1 or SparseDist q_d!)
+            auto td0 = std::chrono::steady_clock::now();
+            if (!all_greedy) draft_dists.resize((size_t)n_slots * (size_t)hi_k);
+            run_mtp_draft_batch_k(sids, anchors, n_slots, hi_k, drafts, all_greedy ? nullptr : draft_dists.data(),
+                                  all_greedy ? draft_p : nullptr);
+            double td_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+            t_draft_ms_ema_ = 0.85f * t_draft_ms_ema_ + 0.15f * (float)td_ms;
 
-        // 1. Batched hi_k-step MTP draft across all n_slots streams (0.45ms/step!)
-        int32_t drafts[MAX_SLOTS * 3];
-        std::vector<SparseDist> draft_dists;
-        if (!all_greedy) draft_dists.resize((size_t)n_slots * (size_t)hi_k);
-        run_mtp_draft_batch_k(sids, anchors, n_slots, hi_k, drafts, all_greedy ? nullptr : draft_dists.data());
+            // 2. Compute calibrated per-stream marginal survival gain `g[i][k] = prod_{j<=k} cal[i] * step_p[i][j]`
+            float gain[MAX_SLOTS][3];
+            for (uint32_t i = 0; i < n_slots; ++i) {
+                KVCacheSlot& kv = slots_[sids[i]];
+                float cal = std::clamp(kv.cal_ema, 0.30f, 1.35f);
+                float surv = 1.0f;
+                for (int k = 0; k < hi_k; ++k) {
+                    float raw_p = 0.65f;
+                    if (all_greedy) {
+                        raw_p = draft_p[i * (uint32_t)hi_k + (uint32_t)k];
+                    } else {
+                        int32_t dk = drafts[i * (uint32_t)hi_k + (uint32_t)k];
+                        float q_d = draft_dists[i * (size_t)hi_k + (size_t)k].prob_of(dk);
+                        raw_p = std::min(0.95f, 0.30f + 0.70f * q_d);
+                    }
+                    float sp = std::clamp(cal * raw_p, 0.05f, 0.98f);
+                    surv *= sp;
+                    gain[i][k] = (k < k_cap[i]) ? surv : -1.0f;
+                }
+                k_slot[i] = 0;
+            }
+
+            // 3. Greedily pack highest marginal-gain draft tokens maximizing `E[emitted] / (T_draft + T_ver(B_tot))`!
+            auto est_ver_ms = [&](uint32_t B) -> float {
+                // Smooth piecewise-linear interpolation over M5 Ultra measured verify latency anchors (B=8,16,24,32,48,64)
+                static constexpr float X[6] = {8.0f, 16.0f, 24.0f, 32.0f, 48.0f, 64.0f};
+                float bf = (float)B;
+                if (bf <= X[0]) return t_ver_ms_ema_[0] * (0.75f + 0.25f * bf / X[0]);
+                for (int j = 0; j < 5; ++j) {
+                    if (bf <= X[j + 1]) {
+                        float u = (bf - X[j]) / (X[j + 1] - X[j]);
+                        return t_ver_ms_ema_[j] * (1.0f - u) + t_ver_ms_ema_[j + 1] * u;
+                    }
+                }
+                return t_ver_ms_ema_[5];
+            };
+
+            uint32_t cur_b = n_slots;
+            float cur_e = (float)n_slots;
+            float best_rate = cur_e / (t_draft_ms_ema_ + est_ver_ms(cur_b));
+            uint32_t max_b = std::min(64u, std::max(n_slots * 2u, hetero_max_b_));
+
+            while (cur_b < max_b) {
+                int best_i = -1;
+                float best_g = -1.0f;
+                for (uint32_t i = 0; i < n_slots; ++i) {
+                    int nxt_k = k_slot[i];
+                    if (nxt_k < k_cap[i] && gain[i][nxt_k] > best_g) {
+                        best_g = gain[i][nxt_k];
+                        best_i = (int)i;
+                    }
+                }
+                if (best_i < 0 || best_g <= 0.02f) break;
+                float new_e = cur_e + best_g;
+                float new_rate = new_e / (t_draft_ms_ema_ + est_ver_ms(cur_b + 1u));
+                // Always take depth-1 drafts above 0.20f if within the same NAX/GEMV bucket, or any positive rate gain!
+                if (new_rate >= best_rate * 0.995f || (k_slot[best_i] == 0 && best_g >= 0.35f && cur_b < 32u)) {
+                    k_slot[best_i]++;
+                    cur_b++;
+                    cur_e = new_e;
+                    if (new_rate > best_rate) best_rate = new_rate;
+                } else {
+                    break;
+                }
+            }
+
+            B_tot = 0u;
+            for (uint32_t i = 0; i < n_slots; ++i) {
+                n_tok[i] = (uint32_t)(k_slot[i] + 1);
+                row_off[i] = B_tot;
+                B_tot += n_tok[i];
+            }
+        }
 
         // 2. Pack ragged B_tot = sum(k_i + 1) tokens into ONE target verify forward pass!
         int32_t ids[MAX_SLOTS * 4];
@@ -702,9 +1076,16 @@ public:
                 ids[row_off[i] + (uint32_t)(k + 1)] = drafts[i * (uint32_t)hi_k + (uint32_t)k];
             }
         }
+        auto tv0 = std::chrono::steady_clock::now();
         forward_batch_slots_ragged(sids, ids, n_slots, row_off, n_tok, B_tot, true /*do_snap*/, all_greedy);
+        double tv_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+        // Update live bucketed verify EMA (ignore >2.5x cold-spike outliers!)
+        int bkt = (B_tot <= 10u) ? 0 : (B_tot <= 18u) ? 1 : (B_tot <= 26u) ? 2 : (B_tot <= 36u) ? 3 : (B_tot <= 52u) ? 4 : 5;
+        if (tv_ms > 2.0 && tv_ms < t_ver_ms_ema_[bkt] * 2.5) {
+            t_ver_ms_ema_[bkt] = 0.85f * t_ver_ms_ema_[bkt] + 0.15f * (float)tv_ms;
+        }
 
-        // 3. Per-stream exact verify + O(1) Ring Snapshot commit + adaptive EMA update!
+        // 3. Per-stream exact verify + O(1) Ring Snapshot commit + cold-spike-proof calibration EMA!
         const int32_t* arg = (const int32_t*)s_arg_out_.cpu_ptr;
         SparseDist p_dist;
         const size_t hc_bytes = (size_t)Qwen38Config::HC_H * 2ull;
@@ -770,7 +1151,19 @@ public:
                 }
             }
             if (ki > 0) {
-                kv.accept_ema = 0.80f * kv.accept_ema + 0.20f * ((float)n_acc / (float)ki);
+                float obs = (float)n_acc / (float)ki;
+                kv.accept_ema = 0.80f * kv.accept_ema + 0.20f * obs;
+                if (hetero_batch_ && !explicit_k) {
+                    float pred_acc = 0.0f, surv = 1.0f;
+                    for (int k = 0; k < ki; ++k) {
+                        float rp = all_greedy ? draft_p[i * (uint32_t)hi_k + (uint32_t)k]
+                                              : std::min(0.95f, 0.30f + 0.70f * draft_dists[i * (size_t)hi_k + (size_t)k].prob_of(drafts[i * (uint32_t)hi_k + (uint32_t)k]));
+                        surv *= std::clamp(rp, 0.05f, 0.98f);
+                        pred_acc += surv;
+                    }
+                    float ratio = std::clamp((float)n_acc / std::max(0.25f, pred_acc), 0.30f, 1.35f);
+                    kv.cal_ema = std::clamp(0.88f * kv.cal_ema + 0.12f * ratio, 0.30f, 1.35f);
+                }
                 stats_.mtp_proposed += (uint64_t)ki;
                 stats_.mtp_accepted += (uint64_t)n_acc;
             }
@@ -1187,7 +1580,8 @@ private:
     MMContext*   ctx_ = nullptr;
     MMArgTable*  at_ = nullptr;
     MetalArena*  arena_ = nullptr;
-    MetalArena*  kv_arena_ = nullptr;
+    MetalArena*  gdn_arena_ = nullptr;
+    MetalArena*  qsa_kv_arena_ = nullptr;
     MetalArena*  scratch_arena_ = nullptr;
     Qwen38Weights w_;
     KVCacheSlot   slots_[MAX_SLOTS];
@@ -1222,11 +1616,21 @@ private:
     int      qsa_lean_ = 0;
     bool     qsa_2tok_sp_ = true;
     bool     moe_atomic_f32_ = true;
-    bool     hc_inj_1tg_ = false;
+    bool     hc_inj_1tg_ = true;
     bool     gdn_dv16_ = false;
+    bool     q8_sb8_ = true;
+    bool     hc_sb8_ = true;
+    bool     gdn_wy_v2_ = true;
+    uint32_t hc_nax_min_b_ = 49u;
+    uint32_t moe_nax_min_b_ = 48u;
+    bool     hetero_batch_ = true;
+    uint32_t hetero_max_b_ = 64u;
+    float    t_ver_ms_ema_[6] = {20.0f, 33.0f, 44.0f, 53.0f, 66.0f, 92.0f};
+    float    t_draft_ms_ema_  = 1.8f;
 
     // Pipelines
     MMPipeline* p_first_touch_ = nullptr;
+    MMPipeline* p_zero_u32_ = nullptr;
     MMPipeline* p_embed_ = nullptr;
     MMPipeline* p_rms_grp_ = nullptr;
     MMPipeline* p_hc_inj_norm_ = nullptr;
@@ -1236,6 +1640,7 @@ private:
     MMPipeline* p_hc_mix_up_red_ = nullptr;
     MMPipeline* p_hc_mix_up_red_nax_ = nullptr;
     MMPipeline* p_hc_mix_up_red_nax64_ = nullptr;
+    MMPipeline* p_hc_mix_up_red_nax64_sb_ = nullptr;
     MMPipeline* p_hc_inj_proj_ = nullptr;
     MMPipeline* p_hc_inj_proj_1tg_ = nullptr;
     MMPipeline* p_hc_reduce_ = nullptr;
@@ -1251,6 +1656,7 @@ private:
     MMPipeline* p_gemm_q8_nax16x32_ = nullptr;
     MMPipeline* p_gemm_q8_nax128_ = nullptr;
     MMPipeline* p_gemm_q8_nax128_sg8_ = nullptr;
+    MMPipeline* p_gemm_q8_nax128_sb8_ = nullptr;
     MMPipeline* p_gemm_q8_nax128_m128_ = nullptr;
     MMPipeline* p_gdn_conv_ = nullptr;
     MMPipeline* p_gdn_conv_pf_ = nullptr;
@@ -1261,6 +1667,7 @@ private:
     MMPipeline* p_gdn_wy_prep_ = nullptr;
     MMPipeline* p_gdn_wy_scan_ = nullptr;
     MMPipeline* p_gdn_wy_prep32f_ = nullptr;
+    MMPipeline* p_gdn_wy_prep32_v2_ = nullptr;
     MMPipeline* p_gdn_wy_scan32dd_ = nullptr;
     MMPipeline* p_gdn_wy_scan32dv16_ = nullptr;
     MMPipeline* p_gdn_wy_prep64_ = nullptr;
@@ -1342,6 +1749,7 @@ private:
             return dst != nullptr;
         };
         return lp("first_touch_u32", p_first_touch_)
+            && lp("zero_u32", p_zero_u32_)
             && lp("embed_q4_to_hc", p_embed_)
             && lp("rms_norm_grouped_bf16", p_rms_grp_)
             && lp("hc_inject_and_norm", p_hc_inj_norm_)
@@ -1351,6 +1759,7 @@ private:
             && lp("hc_mix_up_reduce", p_hc_mix_up_red_)
             && lp("hc_mix_up_reduce_nax", p_hc_mix_up_red_nax_)
             && lp("hc_mix_up_reduce_nax_64", p_hc_mix_up_red_nax64_)
+            && lp("hc_mix_up_reduce_nax_64_sb", p_hc_mix_up_red_nax64_sb_)
             && lp("hc_block_inject_proj", p_hc_inj_proj_)
             && lp("hc_block_inject_proj_1tg", p_hc_inj_proj_1tg_)
             && lp("hc_reduce_bf16", p_hc_reduce_)
@@ -1366,6 +1775,7 @@ private:
             && lp("gemm_q8_nax_16x32", p_gemm_q8_nax16x32_)
             && lp("gemm_q8_nax_128x64", p_gemm_q8_nax128_)
             && lp("gemm_q8_nax_128x64_sg8", p_gemm_q8_nax128_sg8_)
+            && lp("gemm_q8_nax_128x64_sb8", p_gemm_q8_nax128_sb8_)
             && lp("gemm_q8_nax_128x64_m128", p_gemm_q8_nax128_m128_)
             && lp("gdn_conv1d_silu", p_gdn_conv_)
             && lp("gdn_conv1d_silu_prefill", p_gdn_conv_pf_)
@@ -1376,6 +1786,7 @@ private:
             && lp("gdn_wy_prep_32", p_gdn_wy_prep_)
             && lp("gdn_wy_scan_32", p_gdn_wy_scan_)
             && lp("gdn_wy_prep_32_fast", p_gdn_wy_prep32f_)
+            && lp("gdn_wy_prep_32_v2", p_gdn_wy_prep32_v2_)
             && lp("gdn_wy_scan_32_dd", p_gdn_wy_scan32dd_)
             && lp("gdn_wy_scan_32_dv16", p_gdn_wy_scan32dv16_)
             && lp("gdn_wy_prep_64", p_gdn_wy_prep64_)
@@ -1478,7 +1889,7 @@ private:
         s_bkt_tiles_  = A.alloc(4096ull * 8ull);
         s_ind_gu_     = A.alloc(32ull);
         s_ind_dn_     = A.alloc(32ull);
-        constexpr uint64_t MAX_DEC_B = 32ull; // Up to 8 concurrent slots x (K=3 + 1)!
+        constexpr uint64_t MAX_DEC_B = 64ull; // Up to 16 concurrent slots x (K=3 + 1)!
         s_logits_     = A.alloc(MAX_DEC_B * Qwen38Config::VOCAB_SIZE * sizeof(float));
         s_arg_val_    = A.alloc(MAX_DEC_B * 256ull * sizeof(float));
         s_arg_idx_    = A.alloc(MAX_DEC_B * 256ull * sizeof(int32_t));
@@ -1530,7 +1941,7 @@ private:
         if (q8_sg8_ && B >= 128u) {
             Q8NaxParams np{B, N, K, flags};
             uint64_t pa = mm_push_constants(ctx_, &np, sizeof(np));
-            mm_enc_set_pipeline(ctx_, p_gemm_q8_nax128_sg8_);
+            mm_enc_set_pipeline(ctx_, q8_sb8_ ? p_gemm_q8_nax128_sb8_ : p_gemm_q8_nax128_sg8_);
             mm_argtable_set_addr(at_, 0, x_addr);
             mm_argtable_set_addr(at_, 1, q.w.gpu_addr);
             mm_argtable_set_addr(at_, 2, q.s.gpu_addr);
@@ -1551,7 +1962,7 @@ private:
             mm_argtable_set_addr(at_, 5, pa);
             mm_enc_set_argtable(ctx_, at_);
             mm_enc_dispatch_tg(ctx_, (N + 63u) / 64u, B / 128u, 1, 128, 1, 1);
-        } else if (B >= 64u) {
+        } else if (B >= 33u) {
             Q8NaxParams np{B, N, K, flags};
             uint64_t pa = mm_push_constants(ctx_, &np, sizeof(np));
             mm_enc_set_pipeline(ctx_, p_gemm_q8_nax128_);
@@ -1563,10 +1974,10 @@ private:
             mm_argtable_set_addr(at_, 5, pa);
             mm_enc_set_argtable(ctx_, at_);
             mm_enc_dispatch_tg(ctx_, (N + 63u) / 64u, (B + 63u) / 64u, 1, 128, 1, 1);
-        } else if (B >= 17u && B <= 48u) {
+        } else if (B >= 17u) {
             Q8NaxParams np{B, N, K, flags};
             uint64_t pa = mm_push_constants(ctx_, &np, sizeof(np));
-            if (N <= 6144u) {
+            if (N <= 2560u && B <= 20u) {
                 mm_enc_set_pipeline(ctx_, p_gemm_q8_nax16x32_);
                 mm_argtable_set_addr(at_, 0, x_addr);
                 mm_argtable_set_addr(at_, 1, q.w.gpu_addr);
@@ -1587,10 +1998,11 @@ private:
                 mm_enc_set_argtable(ctx_, at_);
                 mm_enc_dispatch_tg(ctx_, (N + 63u) / 64u, (B + 31u) / 32u, 1, 128, 1, 1);
             }
-        } else if (B >= 49u) {
+        } else if (B >= nax16_min_b_ || (B >= 9u && (uint64_t)N * K > 100000000ull)) {
             Q8NaxParams np{B, N, K, flags};
             uint64_t pa = mm_push_constants(ctx_, &np, sizeof(np));
-            mm_enc_set_pipeline(ctx_, p_gemm_q8_nax_);
+            bool use_32 = (N <= 6144u);
+            mm_enc_set_pipeline(ctx_, use_32 ? p_gemm_q8_nax16x32_ : p_gemm_q8_nax16_);
             mm_argtable_set_addr(at_, 0, x_addr);
             mm_argtable_set_addr(at_, 1, q.w.gpu_addr);
             mm_argtable_set_addr(at_, 2, q.s.gpu_addr);
@@ -1598,19 +2010,7 @@ private:
             mm_argtable_set_addr(at_, 4, y_addr);
             mm_argtable_set_addr(at_, 5, pa);
             mm_enc_set_argtable(ctx_, at_);
-            mm_enc_dispatch_tg(ctx_, (N + 63u) / 64u, (B + 63u) / 64u, 1, 128, 1, 1);
-        } else if (B >= 9u && (uint64_t)N * K > 100000000ull) {
-            Q8NaxParams np{B, N, K, flags};
-            uint64_t pa = mm_push_constants(ctx_, &np, sizeof(np));
-            mm_enc_set_pipeline(ctx_, p_gemm_q8_nax16_);
-            mm_argtable_set_addr(at_, 0, x_addr);
-            mm_argtable_set_addr(at_, 1, q.w.gpu_addr);
-            mm_argtable_set_addr(at_, 2, q.s.gpu_addr);
-            mm_argtable_set_addr(at_, 3, q.b.gpu_addr);
-            mm_argtable_set_addr(at_, 4, y_addr);
-            mm_argtable_set_addr(at_, 5, pa);
-            mm_enc_set_argtable(ctx_, at_);
-            mm_enc_dispatch_tg(ctx_, (N + 63u) / 64u, (B + 15u) / 16u, 1, 128, 1, 1);
+            mm_enc_dispatch_tg(ctx_, use_32 ? ((N + 31u) / 32u) : ((N + 63u) / 64u), (B + 15u) / 16u, 1, 128, 1, 1);
         } else if (B == 1u) {
             GemvParams gp{1u, N, K, flags};
             uint64_t pa = mm_push_constants(ctx_, &gp, sizeof(gp));
@@ -1794,7 +2194,7 @@ private:
         }
         mm_enc_barrier(ctx_);
 
-        if (B <= 48u) {
+        if (B < hc_nax_min_b_) {
             HcMixDownParams mdp{B, has_inject ? 1u : 0u};
             uint64_t mdpa = mm_push_constants(ctx_, &mdp, sizeof(mdp));
             mm_enc_set_pipeline(ctx_, p_hc_mix_down_);
@@ -1839,9 +2239,9 @@ private:
         }
         mm_enc_barrier(ctx_);
 
-        if (hc_nax_db_ && B >= 17u) {
+        if (hc_nax_db_ && B >= 16u) {
             uint64_t upa = mm_push_constants(ctx_, &B, sizeof(B));
-            mm_enc_set_pipeline(ctx_, p_hc_mix_up_red_nax64_);
+            mm_enc_set_pipeline(ctx_, hc_sb8_ ? p_hc_mix_up_red_nax64_sb_ : p_hc_mix_up_red_nax64_);
             mm_argtable_set_addr(at_, 0, s_hc_down_.gpu_addr);
             mm_argtable_set_addr(at_, 1, s_hc_norm_.gpu_addr);
             mm_argtable_set_addr(at_, 2, hc.mix_up.w.gpu_addr);
@@ -2045,7 +2445,7 @@ private:
                                Qwen38Config::GDN_FUSED_DIM, Qwen38Config::GDN_QKV_DIM + Qwen38Config::GDN_Z_DIM,
                                (uint32_t)gs.cur, 1.0f / std::sqrt((float)Qwen38Config::GDN_DK)};
                 uint64_t wpa = mm_push_constants(ctx_, &wp, sizeof(wp));
-                mm_enc_set_pipeline(ctx_, gdn_dd32_ ? p_gdn_wy_prep32f_ : p_gdn_wy_prep_);
+                mm_enc_set_pipeline(ctx_, gdn_wy_v2_ ? p_gdn_wy_prep32_v2_ : (gdn_dd32_ ? p_gdn_wy_prep32f_ : p_gdn_wy_prep_));
                 mm_argtable_set_addr(at_, 0, s_gdn_conv_.gpu_addr + conv_off);
                 mm_argtable_set_addr(at_, 1, s_attn_fused_.gpu_addr + fused_off);
                 mm_argtable_set_addr(at_, 2, gw.A_log.gpu_addr);
@@ -2108,6 +2508,100 @@ private:
         }
     }
 
+    // Move 37 R5: Batched Zero-Barrier GDN State Ops across `n_slots` concurrent streams!
+    // Splits conv1d and delta_step into 2 loops across ALL slots -> eliminates (n_slots-1)*36 barriers/step
+    // (252 barriers on c8, 540 barriers on c16!) and saturates all 80 M5 Ultra GPU cores!
+    void encode_gdn_slots_batched(uint32_t layer_idx, const int* slot_ids, const uint32_t* row_off,
+                                  const uint32_t* n_tok, uint32_t n_slots, bool do_snap, uint32_t tree_br0_len = 0u) {
+        if (n_slots == 1u) {
+            encode_gdn_state_ops(slots_[slot_ids[0]], layer_idx, row_off[0], n_tok[0], do_snap, tree_br0_len);
+            return;
+        }
+        const auto& gw = w_.layers[layer_idx].gdn;
+        const int gdn_idx = w_.layers[layer_idx].gdn_idx;
+
+        bool all_b1 = !do_snap && tree_br0_len == 0u;
+        bool all_small = (tree_br0_len == 0u);
+        for (uint32_t si = 0; si < n_slots; ++si) {
+            if (n_tok[si] != 1u) all_b1 = false;
+            if (n_tok[si] >= 32u) all_small = false;
+        }
+
+        if (all_b1) {
+            for (uint32_t si = 0; si < n_slots; ++si) {
+                encode_gdn_state_ops(slots_[slot_ids[si]], layer_idx, row_off[si], 1u, false, 0u);
+            }
+            return;
+        }
+
+        if (all_small) {
+            // Pass 1: ALL slots run conv1d in parallel (disjoint rows + disjoint conv_rings!)
+            mm_enc_set_pipeline(ctx_, p_gdn_conv_);
+            for (uint32_t si = 0; si < n_slots; ++si) {
+                auto& gs = slots_[slot_ids[si]].gdn[gdn_idx];
+                uint64_t fused_off = (uint64_t)row_off[si] * Qwen38Config::GDN_FUSED_DIM * 2ull;
+                uint64_t conv_off  = (uint64_t)row_off[si] * Qwen38Config::GDN_QKV_DIM   * 2ull;
+                GdnConvParams cp{n_tok[si], Qwen38Config::GDN_QKV_DIM, Qwen38Config::GDN_FUSED_DIM,
+                                 (uint32_t)gs.cur, GdnLayerState::RING_SLOTS, do_snap ? 1u : 0u};
+                uint64_t cpa = mm_push_constants(ctx_, &cp, sizeof(cp));
+                mm_argtable_set_addr(at_, 0, s_attn_fused_.gpu_addr + fused_off);
+                mm_argtable_set_addr(at_, 1, s_gdn_conv_.gpu_addr + conv_off);
+                mm_argtable_set_addr(at_, 2, gw.conv1d.gpu_addr);
+                mm_argtable_set_addr(at_, 3, gs.conv_ring.gpu_addr);
+                mm_argtable_set_addr(at_, 4, cpa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, Qwen38Config::GDN_QKV_DIM / 64u, 1, 1, 64, 1, 1);
+            }
+            mm_enc_barrier(ctx_);
+            // Pass 2: ALL slots run delta recurrence in parallel (disjoint rows + disjoint state_rings!)
+            for (uint32_t si = 0; si < n_slots; ++si) {
+                auto& gs = slots_[slot_ids[si]].gdn[gdn_idx];
+                uint64_t fused_off = (uint64_t)row_off[si] * Qwen38Config::GDN_FUSED_DIM * 2ull;
+                uint64_t conv_off  = (uint64_t)row_off[si] * Qwen38Config::GDN_QKV_DIM   * 2ull;
+                uint64_t out_off   = (uint64_t)row_off[si] * Qwen38Config::GDN_V_DIM     * 2ull;
+                if (!do_snap && n_tok[si] >= 16u) {
+                    GdnDeltaPrefillParams dp{n_tok[si], Qwen38Config::GDN_NK, Qwen38Config::GDN_NV, Qwen38Config::GDN_DK, Qwen38Config::GDN_DV,
+                                             Qwen38Config::GDN_FUSED_DIM, Qwen38Config::GDN_QKV_DIM + Qwen38Config::GDN_Z_DIM,
+                                             (uint32_t)gs.cur, 1.0f / std::sqrt((float)Qwen38Config::GDN_DK)};
+                    uint64_t dpa = mm_push_constants(ctx_, &dp, sizeof(dp));
+                    mm_enc_set_pipeline(ctx_, p_gdn_delta_pf_);
+                    mm_argtable_set_addr(at_, 0, s_gdn_conv_.gpu_addr + conv_off);
+                    mm_argtable_set_addr(at_, 1, s_attn_fused_.gpu_addr + fused_off);
+                    mm_argtable_set_addr(at_, 2, gw.A_log.gpu_addr);
+                    mm_argtable_set_addr(at_, 3, gw.dt_bias.gpu_addr);
+                    mm_argtable_set_addr(at_, 4, gs.state_ring.gpu_addr);
+                    mm_argtable_set_addr(at_, 5, s_attn_out_.gpu_addr + out_off);
+                    mm_argtable_set_addr(at_, 6, dpa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, Qwen38Config::GDN_DV / 16u, Qwen38Config::GDN_NV, 1, 128, 1, 1);
+                } else {
+                    GdnDeltaParams dp{n_tok[si], Qwen38Config::GDN_NK, Qwen38Config::GDN_NV, Qwen38Config::GDN_DK, Qwen38Config::GDN_DV,
+                                      Qwen38Config::GDN_FUSED_DIM, Qwen38Config::GDN_QKV_DIM + Qwen38Config::GDN_Z_DIM,
+                                      (uint32_t)gs.cur, GdnLayerState::RING_SLOTS, do_snap ? 1u : 0u, 0u,
+                                      1.0f / std::sqrt((float)Qwen38Config::GDN_DK)};
+                    uint64_t dpa = mm_push_constants(ctx_, &dp, sizeof(dp));
+                    mm_enc_set_pipeline(ctx_, p_gdn_delta_);
+                    mm_argtable_set_addr(at_, 0, s_gdn_conv_.gpu_addr + conv_off);
+                    mm_argtable_set_addr(at_, 1, s_attn_fused_.gpu_addr + fused_off);
+                    mm_argtable_set_addr(at_, 2, gw.A_log.gpu_addr);
+                    mm_argtable_set_addr(at_, 3, gw.dt_bias.gpu_addr);
+                    mm_argtable_set_addr(at_, 4, gs.state_ring.gpu_addr);
+                    mm_argtable_set_addr(at_, 5, s_attn_out_.gpu_addr + out_off);
+                    mm_argtable_set_addr(at_, 6, dpa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, Qwen38Config::GDN_DV / 4u, Qwen38Config::GDN_NV, 1, 128, 1, 1);
+                }
+            }
+            return;
+        }
+
+        // Long cold prefill fallback (>= 32 tokens; barrier between slots if >= 64 uses shared s_wy_*)
+        for (uint32_t si = 0; si < n_slots; ++si) {
+            encode_gdn_state_ops(slots_[slot_ids[si]], layer_idx, row_off[si], n_tok[si], do_snap, tree_br0_len);
+            if (!do_snap && n_tok[si] >= 64u && si + 1u < n_slots) mm_enc_barrier(ctx_);
+        }
+    }
+
     // Full GDN Layer across `n_slots` (each with `k_per_slot` tokens)
     void encode_gdn_layer(uint32_t layer_idx, const int* slot_ids, uint32_t n_slots, uint32_t k_per_slot, bool do_snap, uint32_t tree_br0_len = 0u) {
         const uint32_t B = n_slots * k_per_slot;
@@ -2116,10 +2610,9 @@ private:
         encode_q8_linear(s_x_.gpu_addr, gw.in_proj_fused, s_attn_fused_.gpu_addr, B, Qwen38Config::GDN_FUSED_DIM, Qwen38Config::H, 0u);
         mm_enc_barrier(ctx_);
 
-        // Conv1d + Delta across slots (note: each slot writes disjoint output rows, so conv+delta per slot can run cleanly!)
-        for (uint32_t si = 0; si < n_slots; ++si) {
-            encode_gdn_state_ops(slots_[slot_ids[si]], layer_idx, si * k_per_slot, k_per_slot, do_snap, tree_br0_len);
-        }
+        uint32_t row_off[MAX_SLOTS], n_tok[MAX_SLOTS];
+        for (uint32_t si = 0; si < n_slots; ++si) { row_off[si] = si * k_per_slot; n_tok[si] = k_per_slot; }
+        encode_gdn_slots_batched(layer_idx, slot_ids, row_off, n_tok, n_slots, do_snap, tree_br0_len);
         mm_enc_barrier(ctx_);
 
         GdnNormParams np{B, Qwen38Config::GDN_NV, Qwen38Config::GDN_DV, Qwen38Config::GDN_FUSED_DIM, Qwen38Config::GDN_QKV_DIM, Qwen38Config::RMS_EPS};
@@ -2400,6 +2893,110 @@ private:
         }
     }
 
+    // Move 37 R5: Batched Zero-Barrier Dense QSA across `n_slots` concurrent streams!
+    // When all slots are in dense range (< 2051 tokens, no shared s_idx_scores_/s_idx_sel_), runs prep -> comp -> sdpa
+    // across ALL slots in parallel (-252 barriers/step on c8, -540 on c16!)
+    void encode_qsa_slots_batched(const QsaWeights& qw, uint32_t qsa_idx, bool is_mtp,
+                                  const int* slot_ids, const uint32_t* start_positions,
+                                  const uint32_t* row_off, const uint32_t* n_tok, uint32_t n_slots,
+                                  uint32_t tree_br0_len = 0u, uint32_t tree_fork_pos = 0xFFFFFFFFu) {
+        if (n_slots == 1u) {
+            KVCacheSlot& kv = slots_[slot_ids[0]];
+            QsaLayerCache& qc = is_mtp ? kv.mtp_qsa : kv.qsa[qsa_idx];
+            encode_qsa_slot_ops(qw, qc, start_positions[0], row_off[0], n_tok[0], false, tree_br0_len, tree_fork_pos);
+            return;
+        }
+        constexpr uint32_t DENSE_LIM = Qwen38Config::IDX_BUDGET + 3u;
+        bool all_dense = (tree_br0_len == 0u);
+        for (uint32_t si = 0; si < n_slots; ++si) {
+            if (start_positions[si] + n_tok[si] > DENSE_LIM) { all_dense = false; break; }
+        }
+        if (!all_dense) {
+            for (uint32_t si = 0; si < n_slots; ++si) {
+                KVCacheSlot& kv = slots_[slot_ids[si]];
+                QsaLayerCache& qc = is_mtp ? kv.mtp_qsa : kv.qsa[qsa_idx];
+                encode_qsa_slot_ops(qw, qc, start_positions[si], row_off[si], n_tok[si], false, tree_br0_len, tree_fork_pos);
+                if (si + 1u < n_slots) mm_enc_barrier(ctx_);
+            }
+            return;
+        }
+        // Pass 1: ALL slots run qsa_prep in parallel!
+        mm_enc_set_pipeline(ctx_, p_qsa_prep_);
+        bool any_comp = false;
+        for (uint32_t si = 0; si < n_slots; ++si) {
+            KVCacheSlot& kv = slots_[slot_ids[si]];
+            QsaLayerCache& qc = is_mtp ? kv.mtp_qsa : kv.qsa[qsa_idx];
+            uint64_t fused_off = (uint64_t)row_off[si] * Qwen38Config::QSA_FUSED_DIM * 2ull;
+            QsaPrepParams pp{n_tok[si], start_positions[si], Qwen38Config::QSA_FUSED_DIM, 0u, 0xFFFFFFFFu, Qwen38Config::RMS_EPS, Qwen38Config::ROPE_THETA};
+            uint64_t ppa = mm_push_constants(ctx_, &pp, sizeof(pp));
+            mm_argtable_set_addr(at_, 0, s_attn_fused_.gpu_addr + fused_off);
+            mm_argtable_set_addr(at_, 1, qw.q_norm.gpu_addr);
+            mm_argtable_set_addr(at_, 2, qw.k_norm.gpu_addr);
+            mm_argtable_set_addr(at_, 3, qw.idx_q_norm.gpu_addr);
+            mm_argtable_set_addr(at_, 4, qc.k_cache.gpu_addr);
+            mm_argtable_set_addr(at_, 5, qc.v_cache.gpu_addr);
+            mm_argtable_set_addr(at_, 6, qc.idx_k_raw.gpu_addr);
+            mm_argtable_set_addr(at_, 7, ppa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, 31, n_tok[si], 1, 128, 1, 1);
+            if ((start_positions[si] + n_tok[si]) / 4u > start_positions[si] / 4u) any_comp = true;
+        }
+        mm_enc_barrier(ctx_);
+        // Pass 2: ALL slots with completed 4-token groups run idx_comp in parallel (1 barrier)!
+        if (any_comp) {
+            mm_enc_set_pipeline(ctx_, p_idx_comp_);
+            for (uint32_t si = 0; si < n_slots; ++si) {
+                uint32_t gs = start_positions[si] / 4u;
+                uint32_t ge = (start_positions[si] + n_tok[si]) / 4u;
+                if (ge > gs) {
+                    KVCacheSlot& kv = slots_[slot_ids[si]];
+                    QsaLayerCache& qc = is_mtp ? kv.mtp_qsa : kv.qsa[qsa_idx];
+                    IdxCompParams icp{gs, ge - gs, Qwen38Config::RMS_EPS, Qwen38Config::ROPE_THETA};
+                    uint64_t icpa = mm_push_constants(ctx_, &icp, sizeof(icp));
+                    mm_argtable_set_addr(at_, 0, qc.idx_k_raw.gpu_addr);
+                    mm_argtable_set_addr(at_, 1, qw.idx_k_norm.gpu_addr);
+                    mm_argtable_set_addr(at_, 2, qc.idx_k_comp.gpu_addr);
+                    mm_argtable_set_addr(at_, 3, icpa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, ge - gs, 1, 1, 128, 1, 1);
+                }
+            }
+            mm_enc_barrier(ctx_);
+        }
+        // Pass 3: ALL slots run dense SDPA in parallel!
+        const float scale = 1.0f / std::sqrt((float)Qwen38Config::QSA_HD);
+        for (uint32_t si = 0; si < n_slots; ++si) {
+            KVCacheSlot& kv = slots_[slot_ids[si]];
+            QsaLayerCache& qc = is_mtp ? kv.mtp_qsa : kv.qsa[qsa_idx];
+            uint64_t fused_off = (uint64_t)row_off[si] * Qwen38Config::QSA_FUSED_DIM * 2ull;
+            uint64_t out_off   = (uint64_t)row_off[si] * Qwen38Config::QSA_OUT_DIM * 2ull;
+            if (n_tok[si] >= 16u) {
+                QsaPrefillNaxParams np{n_tok[si], start_positions[si], 0u, Qwen38Config::QSA_FUSED_DIM, scale};
+                uint64_t npa = mm_push_constants(ctx_, &np, sizeof(np));
+                mm_enc_set_pipeline(ctx_, p_qsa_sdpa_nax4_);
+                mm_argtable_set_addr(at_, 0, s_attn_fused_.gpu_addr + fused_off);
+                mm_argtable_set_addr(at_, 1, qc.k_cache.gpu_addr);
+                mm_argtable_set_addr(at_, 2, qc.v_cache.gpu_addr);
+                mm_argtable_set_addr(at_, 3, s_attn_out_.gpu_addr + out_off);
+                mm_argtable_set_addr(at_, 4, npa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, 4, (n_tok[si] + 3u) / 4u, 1, 128, 1, 1);
+            } else {
+                QsaSdpaParams sp{n_tok[si], start_positions[si], 0u, Qwen38Config::QSA_FUSED_DIM, 0u, 0xFFFFFFFFu, scale};
+                uint64_t spa = mm_push_constants(ctx_, &sp, sizeof(sp));
+                mm_enc_set_pipeline(ctx_, p_qsa_sdpa_);
+                mm_argtable_set_addr(at_, 0, s_attn_fused_.gpu_addr + fused_off);
+                mm_argtable_set_addr(at_, 1, qc.k_cache.gpu_addr);
+                mm_argtable_set_addr(at_, 2, qc.v_cache.gpu_addr);
+                mm_argtable_set_addr(at_, 3, s_idx_sel_.gpu_addr);
+                mm_argtable_set_addr(at_, 4, s_attn_out_.gpu_addr + out_off);
+                mm_argtable_set_addr(at_, 5, spa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, Qwen38Config::QSA_NQ, n_tok[si], 1, 128, 1, 1);
+            }
+        }
+    }
+
     void encode_qsa_layer(const QsaWeights& qw, uint32_t qsa_idx, bool is_mtp,
                           const int* slot_ids, const uint32_t* start_positions, uint32_t n_slots, uint32_t k_per_slot,
                           uint32_t tree_br0_len = 0u, uint32_t tree_fork_pos = 0xFFFFFFFFu) {
@@ -2407,12 +3004,9 @@ private:
         encode_q8_linear(s_x_.gpu_addr, qw.qkv_idx_fused, s_attn_fused_.gpu_addr, B, Qwen38Config::QSA_FUSED_DIM, Qwen38Config::H, 0u);
         mm_enc_barrier(ctx_);
 
-        for (uint32_t si = 0; si < n_slots; ++si) {
-            KVCacheSlot& kv = slots_[slot_ids[si]];
-            QsaLayerCache& qc = is_mtp ? kv.mtp_qsa : kv.qsa[qsa_idx];
-            encode_qsa_slot_ops(qw, qc, start_positions[si], si * k_per_slot, k_per_slot, false, tree_br0_len, tree_fork_pos);
-            if (n_slots > 1u && si + 1u < n_slots) mm_enc_barrier(ctx_);
-        }
+        uint32_t row_off[MAX_SLOTS], n_tok[MAX_SLOTS];
+        for (uint32_t si = 0; si < n_slots; ++si) { row_off[si] = si * k_per_slot; n_tok[si] = k_per_slot; }
+        encode_qsa_slots_batched(qw, qsa_idx, is_mtp, slot_ids, start_positions, row_off, n_tok, n_slots, tree_br0_len, tree_fork_pos);
         mm_enc_barrier(ctx_);
 
         encode_q8_linear(s_attn_out_.gpu_addr, qw.o_proj, s_blk_out_.gpu_addr, B, Qwen38Config::H, Qwen38Config::QSA_OUT_DIM, 0u);
@@ -2492,7 +3086,7 @@ private:
             mm_enc_barrier(ctx_);
             return;
         } else {
-            const bool use_nax = (B >= 96u);
+            const bool use_nax = (B >= moe_nax_min_b_);
             const bool use_bm128 = use_nax && moe_bm128_ && (B >= 1024u);
             const bool use_db64 = use_nax && !use_bm128 && moe_db64_;
             const bool use_sg8 = use_nax && !use_bm128 && !use_db64 && moe_sg8_;
@@ -2564,7 +3158,7 @@ private:
                 mm_enc_barrier(ctx_);
             }
 
-            const bool use_atomic_f32 = use_nax && moe_atomic_f32_ && !defer_combine_to_next_hc;
+            const bool use_atomic_f32 = use_nax && (B >= 256u) && moe_atomic_f32_ && !defer_combine_to_next_hc;
             MoeBucketParams mgu{Qwen38Config::TOP_K, Qwen38Config::MOE_INTER, Qwen38Config::H};
             uint64_t mgupa = mm_push_constants(ctx_, &mgu, sizeof(mgu));
             MMPipeline* p_gu = p_moe_gu_ver_;
@@ -2716,8 +3310,8 @@ private:
                 encode_qsa_layer(L.qsa, (uint32_t)L.qsa_idx, false, slot_ids, start_pos, n_slots, k_per_slot, tree_br0_len, tree_fork_pos);
             }
             encode_hc_read(L.mlp_hc, B, true, 0, 1);
-            bool next_can_fuse_moe = (B >= 2u && (B <= 48u || prefill_fuse_moe_)) && !(i == 0u && w_.ple.loaded) && !(i == Qwen38Config::NUM_LAYERS - 1u && finalize_last_inject);
-            bool next_can_fuse_f32 = (B >= 96u && moe_atomic_f32_ && !next_can_fuse_moe) && !(i == 0u && w_.ple.loaded) && !(i == Qwen38Config::NUM_LAYERS - 1u && finalize_last_inject);
+            bool next_can_fuse_moe = (B >= 2u && B < moe_nax_min_b_ && (B <= 48u || prefill_fuse_moe_)) && !(i == 0u && w_.ple.loaded) && !(i == Qwen38Config::NUM_LAYERS - 1u && finalize_last_inject);
+            bool next_can_fuse_f32 = (B >= 256u && B >= moe_nax_min_b_ && moe_atomic_f32_ && !next_can_fuse_moe) && !(i == 0u && w_.ple.loaded) && !(i == Qwen38Config::NUM_LAYERS - 1u && finalize_last_inject);
             encode_moe(L.moe, B, next_can_fuse_moe, next_can_fuse_f32);
             pending_inject_mode = next_can_fuse_moe ? 2 : (next_can_fuse_f32 ? 3 : 1);
         }
@@ -2841,7 +3435,9 @@ private:
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
         encode_backbone_48L(slot_ids, start_pos, n_slots, k_per_slot, do_snap, false);
-        encode_hc_read(w_.final_hc, B, false, 0, (B >= 2u && (B <= 48u || prefill_fuse_moe_)) ? 2 : 1);
+        int final_inject = (B >= 2u && B < moe_nax_min_b_ && (B <= 48u || prefill_fuse_moe_)) ? 2
+                         : ((B >= 256u && B >= moe_nax_min_b_ && moe_atomic_f32_) ? 3 : 1);
+        encode_hc_read(w_.final_hc, B, false, 0, final_inject);
         encode_q8_linear(s_x_.gpu_addr, w_.lm_head, s_logits_.gpu_addr, B, Qwen38Config::VOCAB_SIZE, Qwen38Config::H, 1u);
         mm_enc_barrier(ctx_);
         if (all_greedy) {
@@ -2945,9 +3541,7 @@ private:
             if (!L.is_full) {
                 encode_q8_linear(s_x_.gpu_addr, L.gdn.in_proj_fused, s_attn_fused_.gpu_addr, B_tot, Qwen38Config::GDN_FUSED_DIM, Qwen38Config::H, 0u);
                 mm_enc_barrier(ctx_);
-                for (uint32_t si = 0; si < n_slots; ++si) {
-                    encode_gdn_state_ops(slots_[slot_ids[si]], i, row_off[si], n_tok[si], do_snap, 0u);
-                }
+                encode_gdn_slots_batched(i, slot_ids, row_off, n_tok, n_slots, do_snap, 0u);
                 mm_enc_barrier(ctx_);
                 GdnNormParams np{B_tot, Qwen38Config::GDN_NV, Qwen38Config::GDN_DV, Qwen38Config::GDN_FUSED_DIM, Qwen38Config::GDN_QKV_DIM, Qwen38Config::RMS_EPS};
                 uint64_t npa = mm_push_constants(ctx_, &np, sizeof(np));
@@ -2964,18 +3558,16 @@ private:
             } else {
                 encode_q8_linear(s_x_.gpu_addr, L.qsa.qkv_idx_fused, s_attn_fused_.gpu_addr, B_tot, Qwen38Config::QSA_FUSED_DIM, Qwen38Config::H, 0u);
                 mm_enc_barrier(ctx_);
-                for (uint32_t si = 0; si < n_slots; ++si) {
-                    encode_qsa_slot_ops(L.qsa, slots_[slot_ids[si]].qsa[L.qsa_idx], start_pos[si], row_off[si], n_tok[si], false);
-                    if (n_slots > 1u && si + 1u < n_slots) mm_enc_barrier(ctx_);
-                }
+                encode_qsa_slots_batched(L.qsa, (uint32_t)L.qsa_idx, false, slot_ids, start_pos, row_off, n_tok, n_slots);
                 mm_enc_barrier(ctx_);
                 encode_q8_linear(s_attn_out_.gpu_addr, L.qsa.o_proj, s_blk_out_.gpu_addr, B_tot, Qwen38Config::H, Qwen38Config::QSA_OUT_DIM, 0u);
                 mm_enc_barrier(ctx_);
             }
             encode_hc_read(L.mlp_hc, B_tot, true, 0, 1);
-            bool next_can_fuse_moe = (B_tot >= 2u && (B_tot <= 48u || prefill_fuse_moe_)) && !(i == 0u && w_.ple.loaded);
-            encode_moe(L.moe, B_tot, next_can_fuse_moe, false);
-            pending_inject_mode = next_can_fuse_moe ? 2 : 1;
+            bool next_can_fuse_moe = (B_tot >= 2u && B_tot < moe_nax_min_b_ && (B_tot <= 48u || prefill_fuse_moe_)) && !(i == 0u && w_.ple.loaded);
+            bool next_can_fuse_f32 = (B_tot >= 256u && B_tot >= moe_nax_min_b_ && moe_atomic_f32_ && !next_can_fuse_moe) && !(i == 0u && w_.ple.loaded);
+            encode_moe(L.moe, B_tot, next_can_fuse_moe, next_can_fuse_f32);
+            pending_inject_mode = next_can_fuse_moe ? 2 : (next_can_fuse_f32 ? 3 : 1);
         }
         encode_hc_read(w_.final_hc, B_tot, false, 0, pending_inject_mode);
         encode_q8_linear(s_x_.gpu_addr, w_.lm_head, s_logits_.gpu_addr, B_tot, Qwen38Config::VOCAB_SIZE, Qwen38Config::H, 1u);
@@ -3381,10 +3973,11 @@ private:
         return n_done;
     }
 
-    // Batched K-step (K=1 or K=2) MTP draft across `n_slots` concurrent streams!
-    // Greedy: ALL K steps chained in ONE single command buffer (ZERO CPU-GPU sync between steps!)
+    // Batched K-step (K=1..3) MTP draft across `n_slots` concurrent streams!
+    // Greedy: ALL K steps chained in ONE single command buffer (ZERO CPU-GPU sync between steps!),
+    // optionally recording exact GPU Top2 softmax p1 per (slot, step) for Move 37 Hetero Bayes Packing!
     void run_mtp_draft_batch_k(const int* slot_ids, const int32_t* anchors, uint32_t n_slots, int K_draft,
-                               int32_t* drafts_out, SparseDist* dists_out_opt) {
+                               int32_t* drafts_out, SparseDist* dists_out_opt, float* draft_p1_out = nullptr) {
         const size_t hc_bytes = (size_t)Qwen38Config::HC_H * 2ull;
         uint32_t mpos[MAX_SLOTS];
         for (uint32_t si = 0; si < n_slots; ++si) {
@@ -3439,20 +4032,39 @@ private:
                 encode_moe(w_.mtp.layer0.moe, B, B >= 2u);
                 encode_hc_read(w_.mtp.final_hc, B, false, s_mtp_hc_.gpu_addr, (B >= 2u) ? 2 : 1);
                 const bool slc_q4 = use_draft_q4_ && w_.has_draft_q4;
+                const uint32_t dV = slc_q4 ? Qwen38Weights::DRAFT_VOCAB_N : Qwen38Config::VOCAB_SIZE;
+                const uint32_t rm = slc_q4 ? Qwen38Weights::DRAFT_FREQ_N : 0u;
                 if (slc_q4) encode_q4_draft_head(s_x_.gpu_addr, s_logits_.gpu_addr, B);
                 else encode_q8_linear(s_x_.gpu_addr, w_.lm_head, s_logits_.gpu_addr, B, Qwen38Config::VOCAB_SIZE, Qwen38Config::H, 1u);
                 mm_enc_barrier(ctx_);
-                encode_argmax(s_logits_.gpu_addr, out_ids, B,
-                              slc_q4 ? Qwen38Weights::DRAFT_VOCAB_N : Qwen38Config::VOCAB_SIZE,
-                              slc_q4 ? Qwen38Weights::DRAFT_FREQ_N : 0u);
+                if (draft_p1_out) {
+                    // top2_stage1 writes s_arg_val_ & s_arg_idx_ too -> stage2 writes Top2Out AND p_argmax2_ writes out_ids in parallel!
+                    uint64_t t2_dst = s_top2_out_.gpu_addr + (uint64_t)k * n_slots * sizeof(Top2Out);
+                    encode_top2_conf(s_logits_.gpu_addr, t2_dst, B, dV, rm);
+                    ArgmaxParams ap{B, dV, 256u, rm};
+                    uint64_t apa = mm_push_constants(ctx_, &ap, sizeof(ap));
+                    mm_enc_set_pipeline(ctx_, p_argmax2_);
+                    mm_argtable_set_addr(at_, 0, s_arg_val_.gpu_addr);
+                    mm_argtable_set_addr(at_, 1, s_arg_idx_.gpu_addr);
+                    mm_argtable_set_addr(at_, 2, out_ids);
+                    mm_argtable_set_addr(at_, 3, apa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
+                } else {
+                    encode_argmax(s_logits_.gpu_addr, out_ids, B, dV, rm);
+                }
                 if (k + 1 < K_draft) mm_enc_barrier(ctx_);
             }
             mm_enc_end(ctx_);
             mm_cmd_submit_and_wait(ctx_, nullptr);
             const int32_t* all_ids = (const int32_t*)s_ids_.cpu_ptr;
+            const Top2Out* all_t2  = (const Top2Out*)s_top2_out_.cpu_ptr;
             for (int k = 0; k < K_draft; ++k) {
                 for (uint32_t si = 0; si < n_slots; ++si) {
                     drafts_out[si * (uint32_t)K_draft + (uint32_t)k] = all_ids[(k + 1) * (int)n_slots + (int)si];
+                    if (draft_p1_out) {
+                        draft_p1_out[si * (uint32_t)K_draft + (uint32_t)k] = all_t2[(size_t)k * n_slots + si].p1;
+                    }
                 }
             }
             return;

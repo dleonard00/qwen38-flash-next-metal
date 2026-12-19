@@ -15,7 +15,7 @@ export QWEN38_MODEL_DIR="$MODEL_DIR"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8114}"
 MAX_CTX="${MAX_CTX:-24576}"
-MAX_CONCURRENT="${MAX_CONCURRENT:-8}"
+MAX_CONCURRENT="${MAX_CONCURRENT:-16}"
 MTP_DEPTH="${MTP_DEPTH:-3}"
 BATCH_K="${BATCH_K:-3}"
 USE_PY="${USE_PY:-0}"
@@ -34,7 +34,7 @@ Environment variables:
   HOST                          Bind host (default: 0.0.0.0)
   PORT                          Bind port (default: 8114)
   MAX_CTX                       Max context per slot (default: 24576)
-  MAX_CONCURRENT                Max concurrent slots (default: 8)
+  MAX_CONCURRENT                Max concurrent slots (default: 16)
   MTP_DEPTH                     Single-stream MTP depth (default: 3)
   BATCH_K                       Concurrent batch MTP depth (default: 3)
   USE_PY                        Set to 1 to run legacy Python server.py instead of native C++20 qwen38-http
@@ -70,11 +70,11 @@ cmd_start() {
     fi
     ensure_env
     if [[ "$USE_PY" == "1" ]]; then
-        nohup "$DIR/.venv/bin/python" "$DIR/server.py" \
+        nohup caffeinate -dims "$DIR/.venv/bin/python" "$DIR/server.py" \
             --model-dir "$MODEL_DIR" --host "$HOST" --port "$PORT" --max-ctx "$MAX_CTX" "$@" \
             > "$LOGFILE" 2>&1 &
     else
-        nohup "$DIR/build/qwen38-http" \
+        nohup caffeinate -dims "$DIR/build/qwen38-http" \
             --model-dir "$MODEL_DIR" --host "$HOST" --port "$PORT" --max-ctx "$MAX_CTX" \
             --max-concurrent "$MAX_CONCURRENT" --mtp-depth "$MTP_DEPTH" --batch-k "$BATCH_K" \
             --repo-dir "$DIR" "$@" \

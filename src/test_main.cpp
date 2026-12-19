@@ -31,14 +31,160 @@ int main(int argc, char** argv) {
     std::string metallib  = argv[2];
     std::string prompt_bin = (argc >= 4 && argv[3][0] != '-') ? argv[3] : "/tmp/qwen38_prompt_ids.bin";
     bool ab_prefill = false;
+    bool ab_wave2 = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--ab-prefill") == 0) ab_prefill = true;
+        if (std::strcmp(argv[i], "--ab-wave2") == 0)   ab_wave2 = true;
     }
 
     Qwen38Engine eng;
-    if (!eng.init(model_dir, metallib, 24576, 8, true)) {
+    if (!eng.init(model_dir, metallib, 24576, 16, true)) {
         fprintf(stderr, "Engine init failed!\n");
         return 1;
+    }
+
+    if (ab_wave2) {
+        std::vector<int32_t> prompt = load_bin_ids(prompt_bin);
+        if (prompt.empty()) prompt = {151644, 872, 198, 3838, 374, 220, 16, 22, 353, 220, 17, 18, 30, 151645, 198, 151644, 77091, 198};
+        SampleParams greedy{}; greedy.temperature = 0.0f;
+        SampleParams stoch{};  stoch.temperature = 0.6f; stoch.top_p = 0.95f; stoch.top_k = 40;
+        eng.set_use_prefix_cache(false);
+        eng.set_use_pld(false);
+
+        // 1. Control 0 20/20 Gold AR Reference
+        static const int32_t CTRL0_GOLD[20] = {
+            760, 1156, 6587, 264, 4145, 44896, 25, 220, 16, 22, 23985, 220, 17, 18, 13, 6558, 728, 12204, 25, 220
+        };
+        std::vector<int32_t> ar_ids;
+        int32_t tok = eng.prefill_slot(0, prompt.data(), (uint32_t)prompt.size(), greedy);
+        std::vector<float> ref_lg(eng.last_logits(), eng.last_logits() + Qwen38Config::VOCAB_SIZE);
+        ar_ids.push_back(tok);
+        for (int i = 1; i < 64; ++i) { tok = eng.step_ar_slot(0, tok); ar_ids.push_back(tok); }
+        int c0_mm = -1;
+        for (int i = 0; i < 20; ++i) if (ar_ids[i] != CTRL0_GOLD[i]) { c0_mm = i; break; }
+        fprintf(stderr, "\n=== WAVE 2 PARITY & CONCURRENCY A/B ===\n");
+        fprintf(stderr, "  [1] Control 0 20/20 Gold: %s (first_mm=%d)\n", c0_mm < 0 ? "PASS" : "FAIL", c0_mm);
+
+        // 2. prefill_batch_cold determinism (2 back-to-back runs) + exact parity vs prefill_slot on real prompt!
+        int sids4[4] = {0, 1, 2, 3};
+        const int32_t* ptrs4[4] = {prompt.data(), prompt.data(), prompt.data(), prompt.data()};
+        uint32_t lens4[4] = {(uint32_t)prompt.size(), (uint32_t)prompt.size(), (uint32_t)prompt.size(), (uint32_t)prompt.size()};
+        SampleParams sps4[4] = {greedy, greedy, greedy, greedy};
+        uint64_t seeds4[4] = {42, 42, 42, 42};
+        int32_t bat_t0[4] = {}, bat_t0_b[4] = {};
+        eng.prefill_batch_cold(sids4, ptrs4, lens4, sps4, seeds4, 4, bat_t0);
+        std::vector<float> blg1(eng.last_logits(), eng.last_logits() + Qwen38Config::VOCAB_SIZE);
+        eng.prefill_batch_cold(sids4, ptrs4, lens4, sps4, seeds4, 4, bat_t0_b);
+        float max_det_diff = 0.0f;
+        const float* blg2 = eng.last_logits();
+        for (uint32_t v = 0; v < Qwen38Config::VOCAB_SIZE; ++v) max_det_diff = std::max(max_det_diff, std::fabs(blg1[v] - blg2[v]));
+        int pbc_mm = -1;
+        for (int s = 0; s < 4; ++s) {
+            if (bat_t0[s] != ar_ids[0]) { pbc_mm = s * 100; break; }
+            int32_t t = bat_t0[s];
+            for (int k = 1; k < 24; ++k) {
+                t = eng.step_ar_slot(s, t);
+                if (t != ar_ids[k]) { pbc_mm = s * 100 + k; break; }
+            }
+            if (pbc_mm >= 0) break;
+        }
+        fprintf(stderr, "  [2] prefill_batch_cold vs AR (4 slots x 24 tok): %s (mm=%d, repeat_det_diff=%.8f)\n",
+                pbc_mm < 0 ? "PASS" : "FAIL", pbc_mm, max_det_diff);
+
+        // 3. Uniform vs Hetero Ragged GDN/QSA Logit Diff Check (same prompt on slot 0..3 with k=(3,2,1,0) vs uniform k=3!)
+        for (int s = 0; s < 4; ++s) eng.prefill_slot(s, prompt.data(), (uint32_t)prompt.size(), greedy);
+        BatchSlotReq ru[4], rh[4]; BatchSlotOut ou[4], oh[4];
+        for (int s = 0; s < 4; ++s) { ru[s] = {s, ar_ids[0], 0, 3, 64}; rh[s] = {s, ar_ids[0], 0, 3 - s, 64}; }
+        eng.set_hetero_batch(false);
+        eng.step_batch_k_mtp(ru, 4, 3, ou);
+        std::vector<float> u_lg0(eng.last_logits(), eng.last_logits() + Qwen38Config::VOCAB_SIZE);
+        for (int s = 0; s < 4; ++s) eng.prefill_slot(s, prompt.data(), (uint32_t)prompt.size(), greedy);
+        eng.step_batch_ragged_mtp(rh, 4, 3, oh);
+        float max_uh_diff = 0.0f;
+        const float* hlg = eng.last_logits();
+        for (uint32_t v = 0; v < Qwen38Config::VOCAB_SIZE; ++v) max_uh_diff = std::max(max_uh_diff, std::fabs(hlg[v] - u_lg0[v]));
+        fprintf(stderr, "  [3] Uniform vs Hetero Ragged Step-0 Max Logit Diff: %.8f (%s)\n",
+                max_uh_diff, max_uh_diff < 1e-4f ? "PASS" : "FAIL");
+
+        // 4. Concurrency A/B: c4, c8, c16 — Hetero=0 vs Hetero=1 (maxB=64) for T=0.0 & T=0.6 with exact 64-tok parity!
+        auto bench_conc = [&](uint32_t N, bool hetero, uint32_t max_b, bool is_stoch) {
+            eng.set_hetero_batch(hetero);
+            eng.set_hetero_max_b(max_b);
+            BatchSlotReq reqs[Qwen38Engine::MAX_SLOTS];
+            std::vector<int32_t> seqs[Qwen38Engine::MAX_SLOTS];
+            int sids[Qwen38Engine::MAX_SLOTS];
+            const int32_t* ptrs[Qwen38Engine::MAX_SLOTS];
+            uint32_t lens[Qwen38Engine::MAX_SLOTS];
+            SampleParams sps[Qwen38Engine::MAX_SLOTS];
+            uint64_t seeds[Qwen38Engine::MAX_SLOTS];
+            int32_t t0s[Qwen38Engine::MAX_SLOTS];
+            for (uint32_t s = 0; s < N; ++s) {
+                sids[s] = (int)s;
+                ptrs[s] = prompt.data();
+                lens[s] = (uint32_t)prompt.size();
+                sps[s]  = is_stoch ? stoch : greedy;
+                seeds[s] = 42ull + s;
+            }
+            auto tp0 = std::chrono::steady_clock::now();
+            eng.prefill_batch_cold(sids, ptrs, lens, sps, seeds, N, t0s);
+            double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+            for (uint32_t s = 0; s < N; ++s) {
+                reqs[s] = {(int)s, t0s[s], 0, -1, 64};
+                seqs[s].push_back(t0s[s]);
+            }
+            auto td0 = std::chrono::steady_clock::now();
+            int total_em = 0;
+            while (true) {
+                BatchSlotReq act[Qwen38Engine::MAX_SLOTS];
+                BatchSlotOut out[Qwen38Engine::MAX_SLOTS];
+                uint32_t na = 0;
+                for (uint32_t s = 0; s < N; ++s) {
+                    if ((int)seqs[s].size() < 64) {
+                        reqs[s].rem_tokens = 64 - (int)seqs[s].size();
+                        act[na++] = reqs[s];
+                    }
+                }
+                if (na == 0) break;
+                if (na == 1) {
+                    int32_t ob[8];
+                    int ne = eng.step_c1_spec(act[0].slot_id, act[0].anchor_tok, ob, std::min(act[0].rem_tokens, 6));
+                    int s = act[0].slot_id;
+                    for (int j = 0; j < ne; ++j) seqs[s].push_back(ob[j]);
+                    reqs[s].anchor_tok = seqs[s].back();
+                    total_em += ne;
+                } else {
+                    eng.step_batch_ragged_mtp(act, na, 3, out);
+                    for (uint32_t i = 0; i < na; ++i) {
+                        int s = act[i].slot_id;
+                        for (int j = 0; j < out[i].n_emitted; ++j) seqs[s].push_back(out[i].tokens[j]);
+                        reqs[s].anchor_tok = seqs[s].back();
+                        total_em += out[i].n_emitted;
+                    }
+                }
+            }
+            double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+            int fdiff = -1;
+            if (!is_stoch) {
+                for (uint32_t s = 0; s < N; ++s) {
+                    for (int k = 0; k < 64 && k < (int)seqs[s].size(); ++k) {
+                        if (seqs[s][k] != ar_ids[k]) { fdiff = (int)s * 100 + k; break; }
+                    }
+                    if (fdiff >= 0) break;
+                }
+            }
+            fprintf(stderr, "  c%-2u %s hetero=%d maxB=%2u | pf=%5.1fms | dec=%7.2f tok/s | e2e=%7.2f tok/s | parity=%s(%d)\n",
+                    N, is_stoch ? "T=0.6" : "T=0.0", hetero ? 1 : 0, max_b, pf_ms,
+                    total_em * 1000.0 / dec_ms, (total_em + (int)N) * 1000.0 / (pf_ms + dec_ms),
+                    is_stoch ? "STOCH" : (fdiff < 0 ? "PASS" : "FAIL"), fdiff);
+        };
+
+        for (uint32_t N : {4u, 8u, 16u}) {
+            bench_conc(N, false, 64u, false);
+            bench_conc(N, true,  64u, false);
+            bench_conc(N, false, 64u, true);
+            bench_conc(N, true,  64u, true);
+        }
+        return 0;
     }
 
     if (ab_prefill) {
@@ -56,7 +202,7 @@ int main(int argc, char** argv) {
         // Warmup GPU clocks first so control #0 has zero cold-start skew!
         eng.prefill_slot(0, p4k.data(), (uint32_t)p4k.size(), greedy);
 
-        auto reset_w2c = [&]() {
+        auto reset_w1a = [&]() {
             eng.set_gdn_dd32(true);
             eng.set_gdn_c64(false);
             eng.set_q8_sg8(true);
@@ -72,10 +218,16 @@ int main(int argc, char** argv) {
             eng.set_moe_v2(true);
             eng.set_moe_sg8(false);
             eng.set_qsa_lean(0);
-            eng.set_qsa_2tok_sp(false);
-            eng.set_moe_atomic_f32(false);
-            eng.set_hc_inj_1tg(false);
+            eng.set_qsa_2tok_sp(true);
+            eng.set_moe_atomic_f32(true);
+            eng.set_hc_inj_1tg(true);
             eng.set_gdn_dv16(false);
+            eng.set_q8_sb8(true);
+            eng.set_hc_sb8(true);
+            eng.set_gdn_wy_v2(true);
+            eng.set_hc_nax_min_b(49u);
+            eng.set_moe_nax_min_b(48u);
+            eng.set_nax16_min_b(17u);
         };
         auto run_case = [&](const char* label, int32_t& out_tok4k, int32_t& out_tok16k, float& out_l4k, float& out_l16k, bool show_stage) {
             int32_t t4 = eng.prefill_slot(0, p4k.data(), (uint32_t)p4k.size(), greedy);
@@ -90,35 +242,11 @@ int main(int argc, char** argv) {
             if (show_stage) eng.profile_16k_stage_breakdown(4096u, 12288u);
         };
 
-        fprintf(stderr, "\n=== WAVE 2D SINGLE-LEVER PREFILL A/B SWEEP (4K & 16K COLD, EXACT PARITY) ===\n");
-        int32_t g4 = 0, g16 = 0, t4 = 0, t16 = 0;
-        float gl4 = 0, gl16 = 0, l4 = 0, l16 = 0;
-
-        reset_w2c();
-        run_case("0_w2c_winners", g4, g16, gl4, gl16, false);
-
-        reset_w2c(); eng.set_qsa_2tok_sp(true);
-        run_case("1_qsa_2tok_sp", t4, t16, l4, l16, false);
-
-        reset_w2c(); eng.set_moe_atomic_f32(true);
-        run_case("2_moe_atomic_f32", t4, t16, l4, l16, false);
-
-        reset_w2c(); eng.set_hc_inj_1tg(true);
-        run_case("3_hc_inj_1tg", t4, t16, l4, l16, false);
-
-        reset_w2c(); eng.set_gdn_dv16(true);
-        run_case("4_gdn_dv16", t4, t16, l4, l16, false);
-
-        reset_w2c();
-        eng.set_qsa_2tok_sp(true); eng.set_moe_atomic_f32(true); eng.set_hc_inj_1tg(true); eng.set_gdn_dv16(true);
-        run_case("5_all_w2d", t4, t16, l4, l16, true);
-
-        // Quick Control 0 exact step-0 parity check with all W2D levers ON!
-        int32_t c0t = eng.prefill_slot(0, prompt.data(), (uint32_t)prompt.size(), greedy);
-        fprintf(stderr, "  Control 0 step0 with all_w2d: tok=%d (logit=%.3f, expect 760: 25.445)\n", c0t, eng.last_logits()[c0t]);
-
-        reset_w2c();
-        run_case("6_post_ctrl", t4, t16, l4, l16, false);
+        fprintf(stderr, "\n=== MOVE 37 R5 PREFILL VERIFICATION (4K & 16K COLD, EXACT PARITY) ===\n");
+        int32_t g4 = 0, g16 = 0;
+        float gl4 = 0, gl16 = 0;
+        reset_w1a();
+        run_case("r5_winner", g4, g16, gl4, gl16, true);
         return 0;
     }
 
