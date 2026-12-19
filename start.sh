@@ -15,7 +15,10 @@ export QWEN38_MODEL_DIR="$MODEL_DIR"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8114}"
 MAX_CTX="${MAX_CTX:-24576}"
-MAX_CONCURRENT="${MAX_CONCURRENT:-16}"
+if [[ -z "${MAX_CONCURRENT:-}" ]]; then
+    _MEM_GB=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 137438953472) / 1073741824 ))
+    if (( _MEM_GB >= 256 )); then MAX_CONCURRENT=32; elif (( _MEM_GB >= 96 )); then MAX_CONCURRENT=16; else MAX_CONCURRENT=8; fi
+fi
 MTP_DEPTH="${MTP_DEPTH:-3}"
 BATCH_K="${BATCH_K:-3}"
 USE_PY="${USE_PY:-0}"

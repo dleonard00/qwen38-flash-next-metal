@@ -212,6 +212,123 @@ kernel void hc_inject_f32_and_norm(
     }
 }
 
+// Move 37 R7: 1-TG-per-token Fused HC Inject + Grouped RMSNorm + Block-Inject Proj!
+// Eliminates 192 hc_block_inject_proj launches + 46.7 GB DRAM reads/16K (beats mlx-serve 5150.2 -> 5152.3!)
+// Grid = (1, B), TG = (256 = 8 sg)
+struct HcFusedProjParams { uint32_t B, flags; float eps; }; // flags: bit0=has_prev_inject, bit1=is_f32, bit2=do_inj_proj
+
+kernel void hc_inject_norm_proj_1tg(
+    device bfloat* hc              [[buffer(0)]], // [B, 4, 2560]
+    device const uchar* blk_raw    [[buffer(1)]], // [B, 2560] BF16 or F32
+    device float* hc_inj           [[buffer(2)]], // [B, 4] F32 (read prev_inj, write new inj_out in-place!)
+    device const bfloat* nw        [[buffer(3)]], // [10240] BF16
+    device bfloat* hc_normed       [[buffer(4)]], // [B, 4, 2560]
+    device const bfloat* inj_w     [[buffer(5)]], // [4, 10240] BF16
+    constant HcFusedProjParams& p  [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    uint b = tgid.y;
+    if (b >= p.B) return;
+
+    const bool has_prev = (p.flags & 1u) != 0u;
+    const bool is_f32   = (p.flags & 2u) != 0u;
+    const bool do_proj  = (p.flags & 4u) != 0u;
+
+    float pinj[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float4 yv[3];
+    if (has_prev) {
+        device const float* pi = hc_inj + (uint64_t)b * 4ull;
+        pinj[0] = pi[0]; pinj[1] = pi[1]; pinj[2] = pi[2]; pinj[3] = pi[3];
+        if (is_f32) {
+            device const float* bo = (device const float*)blk_raw + (uint64_t)b * 2560ull;
+            #pragma clang loop unroll(full)
+            for (uint it = 0u; it < 3u; ++it) {
+                uint d = (it * 256u + tid) * 4u;
+                yv[it] = (d < 2560u) ? float4(bfloat4(*(device const float4*)(bo + d))) : float4(0.0f);
+            }
+        } else {
+            device const bfloat* bo = (device const bfloat*)blk_raw + (uint64_t)b * 2560ull;
+            #pragma clang loop unroll(full)
+            for (uint it = 0u; it < 3u; ++it) {
+                uint d = (it * 256u + tid) * 4u;
+                yv[it] = (d < 2560u) ? float4(*(device const bfloat4*)(bo + d)) : float4(0.0f);
+            }
+        }
+    }
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    threadgroup float sbuf[8];
+    uint64_t tok_off = (uint64_t)b * 10240ull;
+
+    for (uint s = 0u; s < 4u; ++s) {
+        uint64_t s_off = (uint64_t)s * 2560ull;
+        device bfloat* hb       = hc + tok_off + s_off;
+        device const bfloat* wb = nw + s_off;
+        device bfloat* yb       = hc_normed + tok_off + s_off;
+
+        float ss = 0.0f;
+        float4 vals[3];
+        if (has_prev) {
+            float inj = pinj[s];
+            #pragma clang loop unroll(full)
+            for (uint it = 0u; it < 3u; ++it) {
+                uint d = (it * 256u + tid) * 4u;
+                if (d < 2560u) {
+                    float4 cur = float4(*(device const bfloat4*)(hb + d));
+                    bfloat4 nv = bfloat4(fma(yv[it], inj, cur));
+                    *(device bfloat4*)(hb + d) = nv;
+                    float4 nvf = float4(nv);
+                    vals[it] = nvf;
+                    ss += dot(nvf, nvf);
+                }
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint it = 0u; it < 3u; ++it) {
+                uint d = (it * 256u + tid) * 4u;
+                if (d < 2560u) {
+                    float4 v = float4(*(device const bfloat4*)(hb + d));
+                    vals[it] = v;
+                    ss += dot(v, v);
+                }
+            }
+        }
+        float inv = rsqrt(block_sum<256>(ss, sbuf, lane, sg) / 2560.0f + p.eps);
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < 3u; ++it) {
+            uint d = (it * 256u + tid) * 4u;
+            if (d < 2560u) {
+                float4 nw4 = float4(*(device const bfloat4*)(wb + d));
+                bfloat4 nbf = bfloat4(vals[it] * inv * nw4);
+                *(device bfloat4*)(yb + d) = nbf;
+                if (do_proj) {
+                    float4 nf = float4(nbf);
+                    uint64_t wd = s_off + d;
+                    a0 += dot(nf, float4(*(device const bfloat4*)(inj_w + 0ull * 10240ull + wd)));
+                    a1 += dot(nf, float4(*(device const bfloat4*)(inj_w + 1ull * 10240ull + wd)));
+                    a2 += dot(nf, float4(*(device const bfloat4*)(inj_w + 2ull * 10240ull + wd)));
+                    a3 += dot(nf, float4(*(device const bfloat4*)(inj_w + 3ull * 10240ull + wd)));
+                }
+            }
+        }
+    }
+
+    if (do_proj) {
+        a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+        threadgroup float sb[4][8];
+        if (lane == 0u) { sb[0][sg] = a0; sb[1][sg] = a1; sb[2][sg] = a2; sb[3][sg] = a3; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < 4u) {
+            float v = (lane < 8u) ? sb[sg][lane] : 0.0f;
+            float tot = simd_sum(v);
+            if (lane == 0u) hc_inj[(uint64_t)b * 4ull + sg] = 2.0f * sigmoid_f32(tot * 0.25f);
+        }
+    }
+}
+
 // Fused MoE Combine + HC Inject + Next HC Grouped RMSNorm for B=2..2048!
 // Eliminates 48 moe_combine_add_shared dispatches + 48 barriers + 48 x s_blk_out_ traffic!
 // Grid = (4, B), TG = (256)

@@ -38,7 +38,7 @@ int main(int argc, char** argv) {
     }
 
     Qwen38Engine eng;
-    if (!eng.init(model_dir, metallib, 24576, 16, true)) {
+    if (!eng.init(model_dir, metallib, 24576, ab_wave2 ? 32 : 16, true)) {
         fprintf(stderr, "Engine init failed!\n");
         return 1;
     }
@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
         eng.set_use_prefix_cache(false);
         eng.set_use_pld(false);
 
-        // 1. Control 0 20/20 Gold AR Reference
+        // 1. Control 0 20/20 Gold AR Reference (default engine config!)
         static const int32_t CTRL0_GOLD[20] = {
             760, 1156, 6587, 264, 4145, 44896, 25, 220, 16, 22, 23985, 220, 17, 18, 13, 6558, 728, 12204, 25, 220
         };
@@ -62,8 +62,8 @@ int main(int argc, char** argv) {
         for (int i = 1; i < 64; ++i) { tok = eng.step_ar_slot(0, tok); ar_ids.push_back(tok); }
         int c0_mm = -1;
         for (int i = 0; i < 20; ++i) if (ar_ids[i] != CTRL0_GOLD[i]) { c0_mm = i; break; }
-        fprintf(stderr, "\n=== WAVE 2 PARITY & CONCURRENCY A/B ===\n");
-        fprintf(stderr, "  [1] Control 0 20/20 Gold: %s (first_mm=%d)\n", c0_mm < 0 ? "PASS" : "FAIL", c0_mm);
+        fprintf(stderr, "\n=== WAVE 3 PARITY & CONCURRENCY A/B (ALL R7 DEFAULTS ON) ===\n");
+        fprintf(stderr, "  [1] Control 0 20/20 Gold (R7 default): %s (first_mm=%d)\n", c0_mm < 0 ? "PASS" : "FAIL", c0_mm);
 
         // 2. prefill_batch_cold determinism (2 back-to-back runs) + exact parity vs prefill_slot on real prompt!
         int sids4[4] = {0, 1, 2, 3};
@@ -178,11 +178,14 @@ int main(int argc, char** argv) {
                     is_stoch ? "STOCH" : (fdiff < 0 ? "PASS" : "FAIL"), fdiff);
         };
 
-        for (uint32_t N : {4u, 8u, 16u}) {
-            bench_conc(N, false, 64u, false);
-            bench_conc(N, true,  64u, false);
-            bench_conc(N, false, 64u, true);
-            bench_conc(N, true,  64u, true);
+        for (uint32_t N : {4u, 8u, 16u, 32u}) {
+            uint32_t mb = (N >= 17u) ? 128u : 64u;
+            eng.set_moe_2b(false);
+            bench_conc(N, true, mb, false);
+            eng.set_moe_2b(true);
+            bench_conc(N, true, mb, false);
+            eng.set_moe_2b(true);
+            bench_conc(N, true, mb, true);
         }
         return 0;
     }
@@ -222,7 +225,13 @@ int main(int argc, char** argv) {
             eng.set_qsa_lean(0);
             eng.set_qsa_2tok_sp(true);
             eng.set_q8_bk128(true);
-            eng.set_moe_bk128(false);
+            eng.set_q8_p136(true);
+            eng.set_moe_bk128(true);
+            eng.set_moe_p136(true);
+            eng.set_hc_p72(true);
+            eng.set_hc_fuse_inj(false);
+            eng.set_qsa_r7_mode(1);
+            eng.set_gdn_p136(true);
             eng.set_max_chunk(8192u);
             eng.set_moe_atomic_f32(true);
             eng.set_hc_inj_1tg(true);
@@ -255,10 +264,9 @@ int main(int argc, char** argv) {
             if (show_stage) eng.profile_16k_stage_breakdown(4096u, 12288u);
         };
 
-        fprintf(stderr, "\n=== MOVE 37 R6 WAVE 4A PREFILL A/B (BK=128 Q4 MoE NAX) ===\n");
-        reset_w1a(); run_case("ctrl_w3c (q8_bk128)", false);
-        reset_w1a(); eng.set_moe_bk128(true); run_case("W4A: moe_bk128", true);
-        reset_w1a(); run_case("ctrl_w3c_end", false);
+        fprintf(stderr, "\n=== MOVE 37 R7 WAVE 2D PREFILL ROCKET A/B (1-TG FUSED HC_INJ_NORM_PROJ: -46.7 GB/16K!) ===\n");
+        reset_w1a(); run_case("W2D_ctrl", false);
+        reset_w1a(); eng.set_hc_fuse_inj(true); run_case("W2D_+hc_fuse_inj", true);
         return 0;
     }
 

@@ -38,7 +38,7 @@ struct MMArgTable {
     id<MTL4ArgumentTable> table;
 };
 
-static constexpr size_t CONST_RING_SIZE = 4 * 1024 * 1024; // 4 MiB total (1 MiB per rotating CMD_RING slot)
+static constexpr size_t CONST_RING_SIZE = 16 * 1024 * 1024; // 16 MiB total (4 MiB per rotating CMD_RING slot for c32!)
 static constexpr int CMD_RING = 4; // Rotating (allocator, cmdbuf, const_slice) slots prevent Metal 4 async races
 static constexpr size_t CONST_SLOT_SIZE = CONST_RING_SIZE / CMD_RING;
 static constexpr int NUM_BANKS = 3; // 0: layers 0..31 (~168 GiB), 1: layers 32..63 (~163 GiB), 2: dspark (~24 GiB)

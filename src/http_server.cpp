@@ -251,7 +251,7 @@ public:
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[32] = {};
+    int32_t toks[64] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -419,7 +419,8 @@ public:
             // 0.000 ms wait when single client (open_conns <= 1 && inflight_tok == 0);
             // when concurrent burst arrives, wait up to 8 ms for peers finishing tokenization so all enter ONE prefill_batch_cold!
             if (pending.size() < free_slots.size() && (inflight_tok.load(std::memory_order_relaxed) > 0 || open_conns.load(std::memory_order_relaxed) > 1)) {
-                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
+                int wait_ms = (open_conns.load(std::memory_order_relaxed) > 8) ? 24 : 16;
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
                 while (!stop_flag.load() && pending.size() < free_slots.size()) {
                     int oc = open_conns.load(std::memory_order_relaxed);
                     int itok = inflight_tok.load(std::memory_order_relaxed);
@@ -548,8 +549,8 @@ public:
                 int sid = it->first;
                 ActiveSlot& sl = it->second;
                 int rem = sl.req->max_tokens - (int)sl.gen_tokens;
-                int32_t out_buf[16];
-                int n_em = eng->step_c1_spec(sid, sl.anchor_tok, out_buf, std::min(std::max(rem, 1), 16));
+                int32_t out_buf[64];
+                int n_em = eng->step_c1_spec(sid, sl.anchor_tok, out_buf, std::min(std::max(rem, 1), 64));
                 sync_stats();
                 if (n_em <= 0 || handle_tokens(sl, out_buf, n_em)) {
                     active.erase(sid);
@@ -1365,7 +1366,15 @@ int main(int argc, char** argv) {
     std::string host = getenv("HOST") ? getenv("HOST") : "0.0.0.0";
     int port = getenv("PORT") ? atoi(getenv("PORT")) : 8114;
     uint32_t max_ctx = getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 24576u;
-    uint32_t slots = getenv("MAX_CONCURRENT") ? (uint32_t)atoi(getenv("MAX_CONCURRENT")) : 16u;
+    uint32_t default_slots = 16u;
+    {
+        uint64_t mem_bytes = 0; size_t sz = sizeof(mem_bytes);
+        if (sysctlbyname("hw.memsize", &mem_bytes, &sz, nullptr, 0) == 0) {
+            if (mem_bytes >= (256ull << 30)) default_slots = 32u;
+            else if (mem_bytes < (96ull << 30)) default_slots = 8u;
+        }
+    }
+    uint32_t slots = getenv("MAX_CONCURRENT") ? (uint32_t)atoi(getenv("MAX_CONCURRENT")) : default_slots;
     int mtp_depth = getenv("MTP_DEPTH") ? atoi(getenv("MTP_DEPTH")) : 3;
     int batch_k = getenv("BATCH_K") ? atoi(getenv("BATCH_K")) : 3;
     bool use_draft_q4 = true;

@@ -46,6 +46,7 @@ struct BatchSlotOut {
 struct EmbedParams           { uint32_t B, H, num_streams; };
 struct RmsGrpParams          { uint32_t B, n_groups, group_size; float eps; };
 struct HcInjectNormParams    { uint32_t B, has_prev_inject; float eps; };
+struct HcFusedProjParams     { uint32_t B, flags; float eps; };
 struct HcMixDownParams       { uint32_t B, has_inject; };
 struct PleConvParams         { uint32_t B, D, cur_slot, ring_slots, do_snap, tree_br0_len; };
 struct GemvParams            { uint32_t B, N, K, flags; };
@@ -70,6 +71,7 @@ struct ShSwiParams           { uint32_t B, inter, stride, g_off, u_off; };
 struct MoeQ4Params           { uint32_t B, top_k, N, K; };
 struct MoeBucketBuildParams  { uint32_t total_slots, num_experts, n_tiles_gu, n_tiles_down, tile_m; };
 struct FusedRouterBucketParams { uint32_t B, E, top_k, stride, n_tiles_gu, n_tiles_down, tile_m; };
+struct FusedRouter2BParams     { uint32_t B, E, top_k, stride, split_c; };
 struct MoeBucketParams       { uint32_t top_k, N, K; };
 struct MoeGatherParams       { uint32_t total_slots, top_k, K; };
 struct ArgmaxParams          { uint32_t B, V, n_blocks, remap_freq; };
@@ -78,7 +80,7 @@ struct Top2Out               { int32_t id1, id2; float p1, p2; };
 
 class Qwen38Engine {
 public:
-    static constexpr uint32_t MAX_SLOTS = 16;
+    static constexpr uint32_t MAX_SLOTS = 32;
     static constexpr uint32_t MAX_CHUNK = 8192;
 
     Qwen38Engine() = default;
@@ -129,7 +131,13 @@ public:
         if (const char* e = std::getenv("QWEN38_QSA_LEAN")) qsa_lean_ = std::atoi(e);
         if (const char* e = std::getenv("QWEN38_QSA_2TOK_SP"))   qsa_2tok_sp_   = (std::atoi(e) != 0);
         if (const char* e = std::getenv("QWEN38_Q8_BK128"))      q8_bk128_      = (std::atoi(e) != 0);
+        if (const char* e = std::getenv("QWEN38_Q8_P136"))       q8_p136_       = (std::atoi(e) != 0);
         if (const char* e = std::getenv("QWEN38_MOE_BK128"))     moe_bk128_     = (std::atoi(e) != 0);
+        if (const char* e = std::getenv("QWEN38_MOE_P136"))      moe_p136_      = (std::atoi(e) != 0);
+        if (const char* e = std::getenv("QWEN38_HC_P72"))        hc_p72_        = (std::atoi(e) != 0);
+        if (const char* e = std::getenv("QWEN38_HC_FUSE_INJ"))   hc_fuse_inj_   = (std::atoi(e) != 0);
+        if (const char* e = std::getenv("QWEN38_QSA_R7"))        qsa_r7_mode_   = std::clamp(std::atoi(e), 0, 1);
+        if (const char* e = std::getenv("QWEN38_GDN_P136"))      gdn_p136_      = (std::atoi(e) != 0);
         if (const char* e = std::getenv("QWEN38_MAX_CHUNK"))     max_chunk_     = (uint32_t)std::clamp(std::atoi(e), 1024, (int)MAX_CHUNK);
         if (const char* e = std::getenv("QWEN38_MOE_ATOMIC")) moe_atomic_f32_ = (std::atoi(e) != 0);
         if (const char* e = std::getenv("QWEN38_HC_INJ_1TG")) hc_inj_1tg_ = (std::atoi(e) != 0);
@@ -140,9 +148,14 @@ public:
         if (const char* e = std::getenv("QWEN38_HC_NAX_MINB")) hc_nax_min_b_ = (uint32_t)std::clamp(std::atoi(e), 8, 65);
         if (const char* e = std::getenv("QWEN38_MOE_NAX_MINB")) moe_nax_min_b_ = (uint32_t)std::clamp(std::atoi(e), 32, 128);
         if (const char* e = std::getenv("QWEN38_HETERO_BATCH")) hetero_batch_ = (std::atoi(e) != 0);
-        if (const char* e = std::getenv("QWEN38_HETERO_MAX_B")) hetero_max_b_ = (uint32_t)std::clamp(std::atoi(e), 16, 64);
-        if (const char* e = std::getenv("QWEN38_C16_MAX_B"))    c16_max_b_    = (uint32_t)std::clamp(std::atoi(e), 16, 64);
+        if (const char* e = std::getenv("QWEN38_HETERO_MAX_B")) hetero_max_b_ = (uint32_t)std::clamp(std::atoi(e), 16, 128);
+        if (const char* e = std::getenv("QWEN38_C16_MAX_B"))    c16_max_b_    = (uint32_t)std::clamp(std::atoi(e), 16, 128);
         if (const char* e = std::getenv("QWEN38_C16_HI_K"))     c16_hi_k_     = std::clamp(std::atoi(e), 0, 3);
+        if (const char* e = std::getenv("QWEN38_C32_MAX_B"))    c32_max_b_    = (uint32_t)std::clamp(std::atoi(e), 32, 128);
+        if (const char* e = std::getenv("QWEN38_C32_HI_K"))     c32_hi_k_     = std::clamp(std::atoi(e), 0, 3);
+        if (const char* e = std::getenv("QWEN38_MOE_2B"))       moe_2b_       = (std::atoi(e) != 0);
+        if (const char* e = std::getenv("QWEN38_MOE_2B_MIN_B")) moe_2b_min_b_ = (uint32_t)std::clamp(std::atoi(e), 8, 128);
+        if (const char* e = std::getenv("QWEN38_MOE_2B_SPLIT")) moe_2b_split_c_ = (uint32_t)std::clamp(std::atoi(e), 1, 16);
 
         auto t1 = std::chrono::steady_clock::now();
         stats_.load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -194,7 +207,13 @@ public:
     void set_qsa_lean(int m)           { qsa_lean_ = m; }
     void set_qsa_2tok_sp(bool v)       { qsa_2tok_sp_ = v; }
     void set_q8_bk128(bool v)          { q8_bk128_ = v; }
+    void set_q8_p136(bool v)           { q8_p136_ = v; }
     void set_moe_bk128(bool v)         { moe_bk128_ = v; }
+    void set_moe_p136(bool v)          { moe_p136_ = v; }
+    void set_hc_p72(bool v)            { hc_p72_ = v; }
+    void set_hc_fuse_inj(bool v)       { hc_fuse_inj_ = v; }
+    void set_qsa_r7_mode(int v)        { qsa_r7_mode_ = std::clamp(v, 0, 1); }
+    void set_gdn_p136(bool v)          { gdn_p136_ = v; }
     void set_max_chunk(uint32_t v)     { max_chunk_ = std::clamp(v, 1024u, MAX_CHUNK); }
     void set_moe_atomic_f32(bool v)    { moe_atomic_f32_ = v; }
     void set_hc_inj_1tg(bool v)        { hc_inj_1tg_ = v; }
@@ -206,9 +225,14 @@ public:
     void set_moe_nax_min_b(uint32_t v) { moe_nax_min_b_ = v; }
     void set_nax16_min_b(uint32_t v)   { nax16_min_b_ = v; }
     void set_hetero_batch(bool v)      { hetero_batch_ = v; }
-    void set_hetero_max_b(uint32_t v)  { hetero_max_b_ = std::clamp(v, 16u, 64u); }
-    void set_c16_max_b(uint32_t v)     { c16_max_b_ = std::clamp(v, 16u, 64u); }
+    void set_hetero_max_b(uint32_t v)  { hetero_max_b_ = std::clamp(v, 16u, 128u); }
+    void set_c16_max_b(uint32_t v)     { c16_max_b_ = std::clamp(v, 16u, 128u); }
     void set_c16_hi_k(int k)           { c16_hi_k_ = std::clamp(k, 0, 3); }
+    void set_c32_max_b(uint32_t v)     { c32_max_b_ = std::clamp(v, 32u, 128u); }
+    void set_c32_hi_k(int k)           { c32_hi_k_ = std::clamp(k, 0, 3); }
+    void set_moe_2b(bool v)            { moe_2b_ = v; }
+    void set_moe_2b_min_b(uint32_t v)  { moe_2b_min_b_ = std::clamp(v, 8u, 128u); }
+    void set_moe_2b_split_c(uint32_t v){ moe_2b_split_c_ = std::clamp(v, 1u, 16u); }
     void set_defer_prefix_save(bool v) { defer_prefix_save_ = v; }
     void commit_pending_prefix_snap() {
         if (!pending_snap_.valid) return;
@@ -491,7 +515,7 @@ public:
             }
             encode_hc_read(L.mlp_hc, B_tot, true, 0, 1);
             bool is_last_layer = (i == Qwen38Config::NUM_LAYERS - 1u);
-            bool next_can_fuse_moe = (B_tot >= 2u && B_tot < moe_nax_min_b_ && (B_tot <= 64u || prefill_fuse_moe_)) && !(i == 0u && w_.ple.loaded) && !is_last_layer;
+            bool next_can_fuse_moe = (B_tot >= 2u && ((moe_2b_ && B_tot >= moe_2b_min_b_ && B_tot <= 128u) || (B_tot < moe_nax_min_b_ && (B_tot <= 64u || prefill_fuse_moe_)))) && !(i == 0u && w_.ple.loaded) && !is_last_layer;
             bool next_can_fuse_f32 = (B_tot >= 256u && B_tot >= moe_nax_min_b_ && moe_atomic_f32_ && !next_can_fuse_moe) && !(i == 0u && w_.ple.loaded) && !is_last_layer;
             encode_moe(L.moe, B_tot, next_can_fuse_moe, next_can_fuse_f32);
             pending_inject_mode = next_can_fuse_moe ? 2 : (next_can_fuse_f32 ? 3 : 1);
@@ -592,16 +616,21 @@ public:
         const bool is_greedy = (kv.sp.temperature <= 1e-6f);
 
         // 1. Try Zero-Cost Prompt Lookup Draft (PLD) first when greedy & prompt repeats verbatim!
-        // Move 37 R6: Escalating 8-Gram PLD (K=5 -> K=15 on consecutive streak >= 2, 0 MB extra RAM, exact rollback+replay!)
-        int32_t drafts[16];
+        // Move 37 R7: Longest-Suffix-Match (16->12->8->6-Gram) Escalating K=5->15->31->63 PLD (0 MB extra RAM, exact rollback+replay!)
+        int32_t drafts[64];
         int n_draft = 0;
         bool used_pld = false;
         if (use_pld_ && is_greedy && max_out > 1 && mtp_depth_ > 0) {
-            const bool can_esc = (kv.pld.streak() >= 2 && max_out >= 16 && kv.seq_len + 16u < max_ctx_);
-            int pd = can_esc ? std::min(15, max_out - 1) : std::min(5, max_out - 1);
-            n_draft = kv.pld.try_draft(anchor_tok, pd, drafts);
+            const int st = kv.pld.streak();
+            int target_pd = (st >= 3) ? 63 : (st == 2) ? 31 : (st == 1) ? 15 : 5;
+            int pd = std::min(target_pd, max_out - 1);
+            if (kv.seq_len + (uint32_t)pd + 2u >= max_ctx_) {
+                pd = std::max(0, std::min(pd, (int)max_ctx_ - (int)kv.seq_len - 2));
+            }
+            const bool can_esc = (st >= 1 && pd >= 12);
+            n_draft = (pd >= 2) ? kv.pld.try_draft(anchor_tok, pd, drafts) : 0;
             if (n_draft >= 12 && can_esc) {
-                // Escalated B = n_draft + 1 (up to 16 tokens in ONE GPU pass!) with exact 0.11ms GDN/PLE rollback guard!
+                // Escalated B = n_draft + 1 (up to 64 tokens in ONE GPU pass!) with exact 0.11ms GDN/PLE rollback guard!
                 commit_pending_prefix_snap();
                 if (w_.mtp.loaded && kv.mtp_pend_cnt > 0u) {
                     mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
@@ -626,7 +655,7 @@ public:
                 mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
 
                 const uint32_t S_esc = (uint32_t)(n_draft + 1);
-                int32_t seq_esc[16];
+                int32_t seq_esc[64];
                 seq_esc[0] = anchor_tok;
                 for (int i = 0; i < n_draft; ++i) seq_esc[i + 1] = drafts[i];
                 forward_single_slot(kv, seq_esc, S_esc, false /*do_snap*/, false);
@@ -660,17 +689,26 @@ public:
                     mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
                     forward_single_slot(kv, seq_esc, (uint32_t)(n_acc + 1), false /*do_snap*/, false);
                 }
-                // Queue MTP pending hidden states cleanly (keep_m = n_acc + 1 <= 16!)
+                // Queue or flush MTP pending hidden states cleanly (zero extra KV RAM for keep_m > 16!)
                 if (w_.mtp.loaded) {
                     const size_t hc_bytes = (size_t)Qwen38Config::HC_H * 2ull;
                     const int keep_m = n_acc + 1;
-                    for (int i = 1; i < keep_m; ++i) {
-                        if (kv.mtp_pend_cnt < 16u) {
-                            if (kv.mtp_pend_cnt == 0u) kv.mtp_pend_start = orig_seq + (uint32_t)(i - 1);
-                            std::memcpy((uint8_t*)kv.mtp_pend_hc.cpu_ptr + (size_t)kv.mtp_pend_cnt * hc_bytes,
-                                        (uint8_t*)s_hc_.cpu_ptr + (size_t)(i - 1) * hc_bytes, hc_bytes);
-                            ((int32_t*)kv.mtp_pend_id.cpu_ptr)[kv.mtp_pend_cnt] = seq_esc[i];
-                            kv.mtp_pend_cnt++;
+                    if (keep_m > 16) {
+                        std::memcpy(s_ids_.cpu_ptr, seq_esc + 1, (size_t)(keep_m - 1) * sizeof(int32_t));
+                        mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
+                        encode_mtp_kv_prefill(kv, s_hc_.gpu_addr, s_ids_.gpu_addr, orig_seq, (uint32_t)(keep_m - 1));
+                        mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
+                        kv.mtp_pos = orig_seq + (uint32_t)(keep_m - 1);
+                        kv.mtp_pend_cnt = 0u;
+                    } else {
+                        for (int i = 1; i < keep_m; ++i) {
+                            if (kv.mtp_pend_cnt < 16u) {
+                                if (kv.mtp_pend_cnt == 0u) kv.mtp_pend_start = orig_seq + (uint32_t)(i - 1);
+                                std::memcpy((uint8_t*)kv.mtp_pend_hc.cpu_ptr + (size_t)kv.mtp_pend_cnt * hc_bytes,
+                                            (uint8_t*)s_hc_.cpu_ptr + (size_t)(i - 1) * hc_bytes, hc_bytes);
+                                ((int32_t*)kv.mtp_pend_id.cpu_ptr)[kv.mtp_pend_cnt] = seq_esc[i];
+                                kv.mtp_pend_cnt++;
+                            }
                         }
                     }
                 }
@@ -1110,7 +1148,7 @@ public:
                 if (i > 0u && ki != k_slot[0]) uniform = false;
             }
             if (hi_k == 0) { step_batch_ar(reqs, n_slots, outs); return; }
-            if (uniform && B_tot <= 64u) {
+            if (uniform && B_tot <= 128u) {
                 step_batch_k_mtp(reqs, n_slots, k_slot[0], outs);
                 for (uint32_t i = 0; i < n_slots; ++i) {
                     KVCacheSlot& kv = slots_[sids[i]];
@@ -1123,8 +1161,12 @@ public:
             run_mtp_draft_batch_k(sids, anchors, n_slots, hi_k, drafts, all_greedy ? nullptr : draft_dists.data(), nullptr);
         } else {
             // Move 37 Heterogeneous Per-Stream Marginal-Gain Bayes Packing!
-            // 1. Draft `hi_k` steps across all active streams (c16 caps hi_k to c16_hi_k_ saving 33% draft cost!)
-            if (n_slots >= 9u) {
+            // 1. Draft `hi_k` steps across all active streams (c16/c32 cap hi_k saving draft cost!)
+            if (n_slots >= 17u) {
+                if (c32_hi_k_ == 0) { step_batch_ar(reqs, n_slots, outs); return; }
+                hi_k = std::min(hi_k, c32_hi_k_);
+                for (uint32_t i = 0; i < n_slots; ++i) k_cap[i] = std::min(k_cap[i], hi_k);
+            } else if (n_slots >= 9u) {
                 if (c16_hi_k_ == 0) { step_batch_ar(reqs, n_slots, outs); return; }
                 hi_k = std::min(hi_k, c16_hi_k_);
                 for (uint32_t i = 0; i < n_slots; ++i) k_cap[i] = std::min(k_cap[i], hi_k);
@@ -1158,26 +1200,28 @@ public:
                 k_slot[i] = 0;
             }
 
-            // 3. Greedily pack highest marginal-gain draft tokens maximizing `E[emitted] / (T_draft + T_ver(B_tot))`!
+            // 3. Greedily pack highest marginal-gain draft tokens maximizing `E[emitted] / (T_draft + T_ver(reg, B_tot))`!
+            const int reg = (n_slots <= 4u) ? 0 : (n_slots <= 8u) ? 1 : (n_slots <= 16u) ? 2 : 3;
             auto est_ver_ms = [&](uint32_t B) -> float {
-                // Smooth piecewise-linear interpolation over M5 Ultra measured verify latency anchors (B=8,16,24,32,48,64)
-                static constexpr float X[6] = {8.0f, 16.0f, 24.0f, 32.0f, 48.0f, 64.0f};
+                // Smooth piecewise-linear interpolation over per-regime M5 Ultra verify latency anchors (B=8..128)
+                static constexpr float X[8] = {8.0f, 16.0f, 24.0f, 32.0f, 48.0f, 64.0f, 96.0f, 128.0f};
+                const float* Y = t_ver_ms_ema_[reg];
                 float bf = (float)B;
-                if (bf <= X[0]) return t_ver_ms_ema_[0] * (0.75f + 0.25f * bf / X[0]);
-                for (int j = 0; j < 5; ++j) {
+                if (bf <= X[0]) return Y[0] * (0.75f + 0.25f * bf / X[0]);
+                for (int j = 0; j < 7; ++j) {
                     if (bf <= X[j + 1]) {
                         float u = (bf - X[j]) / (X[j + 1] - X[j]);
-                        return t_ver_ms_ema_[j] * (1.0f - u) + t_ver_ms_ema_[j + 1] * u;
+                        return Y[j] * (1.0f - u) + Y[j + 1] * u;
                     }
                 }
-                return t_ver_ms_ema_[5];
+                return Y[7];
             };
 
             uint32_t cur_b = n_slots;
             float cur_e = (float)n_slots;
             float best_rate = cur_e / (t_draft_ms_ema_ + est_ver_ms(cur_b));
-            uint32_t cap_b = (n_slots >= 9u) ? c16_max_b_ : hetero_max_b_;
-            uint32_t max_b = std::min(64u, std::max(n_slots, cap_b));
+            uint32_t cap_b = (n_slots >= 17u) ? c32_max_b_ : ((n_slots >= 9u) ? c16_max_b_ : hetero_max_b_);
+            uint32_t max_b = std::min(128u, std::max(n_slots, cap_b));
 
             while (cur_b < max_b) {
                 int best_i = -1;
@@ -1192,8 +1236,8 @@ public:
                 if (best_i < 0 || best_g <= 0.02f) break;
                 float new_e = cur_e + best_g;
                 float new_rate = new_e / (t_draft_ms_ema_ + est_ver_ms(cur_b + 1u));
-                // Always take depth-1 drafts above 0.20f if within the same NAX/GEMV bucket, or any positive rate gain!
-                if (new_rate >= best_rate * 0.995f || (k_slot[best_i] == 0 && best_g >= 0.35f && cur_b < 32u)) {
+                // Take any positive rate gain, or high-confidence depth-1 drafts whose stream experts are already hot in the wave!
+                if (new_rate >= best_rate * 0.995f || (k_slot[best_i] == 0 && best_g >= 0.45f)) {
                     k_slot[best_i]++;
                     cur_b++;
                     cur_e = new_e;
@@ -1222,10 +1266,12 @@ public:
         auto tv0 = std::chrono::steady_clock::now();
         forward_batch_slots_ragged(sids, ids, n_slots, row_off, n_tok, B_tot, true /*do_snap*/, all_greedy);
         double tv_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
-        // Update live bucketed verify EMA (ignore >2.5x cold-spike outliers!)
-        int bkt = (B_tot <= 10u) ? 0 : (B_tot <= 18u) ? 1 : (B_tot <= 26u) ? 2 : (B_tot <= 36u) ? 3 : (B_tot <= 52u) ? 4 : 5;
-        if (tv_ms > 2.0 && tv_ms < t_ver_ms_ema_[bkt] * 2.5) {
-            t_ver_ms_ema_[bkt] = 0.85f * t_ver_ms_ema_[bkt] + 0.15f * (float)tv_ms;
+        // Update live per-regime bucketed verify EMA (isolated across c<=4 / c5..8 / c9..16 / c17..32 so c4 never poisons c16!)
+        const int reg_u = (n_slots <= 4u) ? 0 : (n_slots <= 8u) ? 1 : (n_slots <= 16u) ? 2 : 3;
+        int bkt = (B_tot <= 10u) ? 0 : (B_tot <= 18u) ? 1 : (B_tot <= 26u) ? 2 : (B_tot <= 36u) ? 3
+                : (B_tot <= 52u) ? 4 : (B_tot <= 72u) ? 5 : (B_tot <= 108u) ? 6 : 7;
+        if (tv_ms > 2.0 && tv_ms < t_ver_ms_ema_[reg_u][bkt] * 2.5) {
+            t_ver_ms_ema_[reg_u][bkt] = 0.85f * t_ver_ms_ema_[reg_u][bkt] + 0.15f * (float)tv_ms;
         }
 
         // 3. Per-stream exact verify + O(1) Ring Snapshot commit + cold-spike-proof calibration EMA!
@@ -1531,7 +1577,7 @@ public:
 
                     Qsa4TokSpParams np{B, n_blk2, Qwen38Config::QSA_FUSED_DIM, n_blk2, scale};
                     uint64_t npa = mm_push_constants(ctx_, &np, sizeof(np));
-                    mm_enc_set_pipeline(ctx_, p_qsa_sdpa_nax2_sp_);
+                    mm_enc_set_pipeline(ctx_, (qsa_r7_mode_ >= 1) ? p_qsa_sdpa_nax2_sp_p136_ : p_qsa_sdpa_nax2_sp_);
                     mm_argtable_set_addr(at_, 0, s_moe_out_.gpu_addr);
                     mm_argtable_set_addr(at_, 1, s_attn_fused_.gpu_addr);
                     mm_argtable_set_addr(at_, 2, qc.k_cache.gpu_addr);
@@ -1759,7 +1805,13 @@ private:
     int      qsa_lean_ = 0;
     bool     qsa_2tok_sp_ = true;
     bool     q8_bk128_ = true;
+    bool     q8_p136_ = true;      // Move 37 R7: LDS=136 padded + software-pipelined Q8 BK=128 NAX (-62.5ms @ 16K!)
     bool     moe_bk128_ = true;
+    bool     moe_p136_ = true;     // Move 37 R7: LDS=136 padded + software-pipelined 4-SG Q4 MoE BK=128 NAX
+    bool     hc_p72_ = true;       // Move 37 R7: LDS=72 padded + software-pipelined HC mix_up_reduce NAX
+    bool     hc_fuse_inj_ = true;  // Move 37 R7: 1-TG fused HC inject + norm + block_inject proj (-46.7 GB/16K!)
+    int      qsa_r7_mode_ = 1;     // Move 37 R7: 0=base, 1=LDS=136 4-SG
+    bool     gdn_p136_ = true;     // Move 37 R7: LDS=136 padded GDN WY prep + scan
     uint32_t max_chunk_ = 8192u;
     bool     moe_atomic_f32_ = true;
     bool     hc_inj_1tg_ = true;
@@ -1773,6 +1825,11 @@ private:
     uint32_t hetero_max_b_ = 64u;
     uint32_t c16_max_b_ = 48u;
     int      c16_hi_k_ = 2;
+    uint32_t c32_max_b_ = 128u;
+    int      c32_hi_k_ = 3;
+    bool     moe_2b_ = true;       // Move 37 R7: 2-Bucket Concurrent Wave MoE (c<=4 ver + c>=5 direct-gather nax16_p136)
+    uint32_t moe_2b_min_b_ = 24u;
+    uint32_t moe_2b_split_c_ = 4u;
     bool     defer_prefix_save_ = false;
     struct PendingPrefixSnap {
         bool valid = false;
@@ -1782,7 +1839,13 @@ private:
         int32_t ple_prev[2] = {Qwen38Config::EOS_PLE, Qwen38Config::EOS_PLE};
         uint32_t mtp_pos = 0u;
     } pending_snap_;
-    float    t_ver_ms_ema_[6] = {20.0f, 33.0f, 44.0f, 53.0f, 66.0f, 92.0f};
+    // Per-regime verify latency anchors (c<=4, c5..8, c9..16, c17..32) over B={8,16,24,32,48,64,96,128}
+    float    t_ver_ms_ema_[4][8] = {
+        {20.0f, 30.0f, 40.0f, 50.0f, 64.0f, 80.0f, 108.0f, 134.0f}, // c<=4
+        {24.0f, 35.0f, 45.0f, 54.0f, 68.0f, 84.0f, 112.0f, 138.0f}, // c5..8
+        {28.0f, 42.0f, 50.0f, 58.0f, 70.0f, 84.0f, 110.0f, 135.0f}, // c9..16 (16 diverse streams -> higher base B=16, flatter marginal slope!)
+        {34.0f, 46.0f, 54.0f, 62.0f, 74.0f, 86.0f, 110.0f, 132.0f}, // c17..32
+    };
     float    t_draft_ms_ema_  = 1.8f;
 
     // Pipelines
@@ -1792,12 +1855,14 @@ private:
     MMPipeline* p_rms_grp_ = nullptr;
     MMPipeline* p_hc_inj_norm_ = nullptr;
     MMPipeline* p_hc_inj_f32_norm_ = nullptr;
+    MMPipeline* p_hc_inj_norm_proj_1tg_ = nullptr;
     MMPipeline* p_hc_inj_moe_norm_ = nullptr;
     MMPipeline* p_hc_mix_down_ = nullptr;
     MMPipeline* p_hc_mix_up_red_ = nullptr;
     MMPipeline* p_hc_mix_up_red_nax_ = nullptr;
     MMPipeline* p_hc_mix_up_red_nax64_ = nullptr;
     MMPipeline* p_hc_mix_up_red_nax64_sb_ = nullptr;
+    MMPipeline* p_hc_mix_up_red_nax64_sb_p72_ = nullptr;
     MMPipeline* p_hc_inj_proj_ = nullptr;
     MMPipeline* p_hc_inj_proj_1tg_ = nullptr;
     MMPipeline* p_hc_reduce_ = nullptr;
@@ -1815,6 +1880,7 @@ private:
     MMPipeline* p_gemm_q8_nax128_sg8_ = nullptr;
     MMPipeline* p_gemm_q8_nax128_sb8_ = nullptr;
     MMPipeline* p_gemm_q8_nax128_bk128_ = nullptr;
+    MMPipeline* p_gemm_q8_nax128_bk128_p136_ = nullptr;
     MMPipeline* p_gemm_q8_nax128_m128_ = nullptr;
     MMPipeline* p_gdn_conv_ = nullptr;
     MMPipeline* p_gdn_conv_pf_ = nullptr;
@@ -1826,7 +1892,9 @@ private:
     MMPipeline* p_gdn_wy_scan_ = nullptr;
     MMPipeline* p_gdn_wy_prep32f_ = nullptr;
     MMPipeline* p_gdn_wy_prep32_v2_ = nullptr;
+    MMPipeline* p_gdn_wy_prep32_v2_p136_ = nullptr;
     MMPipeline* p_gdn_wy_scan32dd_ = nullptr;
+    MMPipeline* p_gdn_wy_scan32dd_p136_ = nullptr;
     MMPipeline* p_gdn_wy_scan32dv16_ = nullptr;
     MMPipeline* p_gdn_wy_prep64_ = nullptr;
     MMPipeline* p_gdn_wy_scan64_ = nullptr;
@@ -1849,6 +1917,7 @@ private:
     MMPipeline* p_qsa_sdpa_nax4_ = nullptr;
     MMPipeline* p_qsa_sdpa_nax4_sp_ = nullptr;
     MMPipeline* p_qsa_sdpa_nax2_sp_ = nullptr;
+    MMPipeline* p_qsa_sdpa_nax2_sp_p136_ = nullptr;
     MMPipeline* p_qsa_sdpa_lean_ = nullptr;
     MMPipeline* p_qsa_sdpa_lean256_ = nullptr;
     MMPipeline* p_router_ = nullptr;
@@ -1858,8 +1927,11 @@ private:
     MMPipeline* p_moe_dn_b1_comb_ = nullptr;
     MMPipeline* p_moe_bkt_build_ = nullptr;
     MMPipeline* p_router_bkt_ = nullptr;
+    MMPipeline* p_router_bkt_2b_ = nullptr;
     MMPipeline* p_moe_gu_ver_ = nullptr;
     MMPipeline* p_moe_dn_ver_ = nullptr;
+    MMPipeline* p_moe_hot_gu_nax16_ = nullptr;
+    MMPipeline* p_moe_hot_dn_nax16_ = nullptr;
     MMPipeline* p_moe_gu_nax_ = nullptr;
     MMPipeline* p_moe_dn_nax_ = nullptr;
     MMPipeline* p_moe_gu_nax128_ = nullptr;
@@ -1873,6 +1945,8 @@ private:
     MMPipeline* p_moe_dn_nax_at_ = nullptr;
     MMPipeline* p_moe_gu_nax_bk128_ = nullptr;
     MMPipeline* p_moe_dn_nax_bk128_at_ = nullptr;
+    MMPipeline* p_moe_gu_nax_bk128_p136_ = nullptr;
+    MMPipeline* p_moe_dn_nax_bk128_at_p136_ = nullptr;
     MMPipeline* p_moe_init_sh_f32_ = nullptr;
     MMPipeline* p_moe_cast_f32_ = nullptr;
     MMPipeline* p_moe_gather_ = nullptr;
@@ -1915,12 +1989,14 @@ private:
             && lp("rms_norm_grouped_bf16", p_rms_grp_)
             && lp("hc_inject_and_norm", p_hc_inj_norm_)
             && lp("hc_inject_f32_and_norm", p_hc_inj_f32_norm_)
+            && lp("hc_inject_norm_proj_1tg", p_hc_inj_norm_proj_1tg_)
             && lp("hc_inject_moe_and_norm", p_hc_inj_moe_norm_)
             && lp("hc_mix_down_fast", p_hc_mix_down_)
             && lp("hc_mix_up_reduce", p_hc_mix_up_red_)
             && lp("hc_mix_up_reduce_nax", p_hc_mix_up_red_nax_)
             && lp("hc_mix_up_reduce_nax_64", p_hc_mix_up_red_nax64_)
             && lp("hc_mix_up_reduce_nax_64_sb", p_hc_mix_up_red_nax64_sb_)
+            && lp("hc_mix_up_reduce_nax_64_sb_p72", p_hc_mix_up_red_nax64_sb_p72_)
             && lp("hc_block_inject_proj", p_hc_inj_proj_)
             && lp("hc_block_inject_proj_1tg", p_hc_inj_proj_1tg_)
             && lp("hc_reduce_bf16", p_hc_reduce_)
@@ -1938,6 +2014,7 @@ private:
             && lp("gemm_q8_nax_128x64_sg8", p_gemm_q8_nax128_sg8_)
             && lp("gemm_q8_nax_128x64_sb8", p_gemm_q8_nax128_sb8_)
             && lp("gemm_q8_nax_128x64_bk128", p_gemm_q8_nax128_bk128_)
+            && lp("gemm_q8_nax_128x64_bk128_p136", p_gemm_q8_nax128_bk128_p136_)
             && lp("gemm_q8_nax_128x64_m128", p_gemm_q8_nax128_m128_)
             && lp("gdn_conv1d_silu", p_gdn_conv_)
             && lp("gdn_conv1d_silu_prefill", p_gdn_conv_pf_)
@@ -1949,7 +2026,9 @@ private:
             && lp("gdn_wy_scan_32", p_gdn_wy_scan_)
             && lp("gdn_wy_prep_32_fast", p_gdn_wy_prep32f_)
             && lp("gdn_wy_prep_32_v2", p_gdn_wy_prep32_v2_)
+            && lp("gdn_wy_prep_32_v2_p136", p_gdn_wy_prep32_v2_p136_)
             && lp("gdn_wy_scan_32_dd", p_gdn_wy_scan32dd_)
+            && lp("gdn_wy_scan_32_dd_p136", p_gdn_wy_scan32dd_p136_)
             && lp("gdn_wy_scan_32_dv16", p_gdn_wy_scan32dv16_)
             && lp("gdn_wy_prep_64", p_gdn_wy_prep64_)
             && lp("gdn_wy_scan_64", p_gdn_wy_scan64_)
@@ -1972,6 +2051,7 @@ private:
             && lp("qsa_sdpa_prefill_nax_4tok", p_qsa_sdpa_nax4_)
             && lp("qsa_sdpa_prefill_nax_4tok_sparse", p_qsa_sdpa_nax4_sp_)
             && lp("qsa_sdpa_prefill_nax_2tok_sp", p_qsa_sdpa_nax2_sp_)
+            && lp("qsa_sdpa_prefill_nax_2tok_sp_p136", p_qsa_sdpa_nax2_sp_p136_)
             && lp("qsa_sdpa_prefill_nax_lean", p_qsa_sdpa_lean_)
             && lp("qsa_sdpa_prefill_nax_256_lean", p_qsa_sdpa_lean256_)
             && lp("router_softmax_topk_qwen38", p_router_)
@@ -1981,8 +2061,11 @@ private:
             && lp("moe_q4_down_b1_combine", p_moe_dn_b1_comb_)
             && lp("moe_build_buckets_512", p_moe_bkt_build_)
             && lp("router_topk_and_bucket_512", p_router_bkt_)
+            && lp("router_topk_and_bucket_512_2b", p_router_bkt_2b_)
             && lp("moe_q4_verify_gu_swiglu", p_moe_gu_ver_)
             && lp("moe_q4_verify_down", p_moe_dn_ver_)
+            && lp("moe_q4_hot_gu_nax16_p136", p_moe_hot_gu_nax16_)
+            && lp("moe_q4_hot_dn_nax16_p136", p_moe_hot_dn_nax16_)
             && lp("moe_q4_bucket_gu_swiglu_nax", p_moe_gu_nax_)
             && lp("moe_q4_bucket_down_nax", p_moe_dn_nax_)
             && lp("moe_q4_bucket_gu_swiglu_nax_128", p_moe_gu_nax128_)
@@ -1996,6 +2079,8 @@ private:
             && lp("moe_q4_bucket_down_nax_atomic", p_moe_dn_nax_at_)
             && lp("moe_q4_bucket_gu_swiglu_nax_bk128", p_moe_gu_nax_bk128_)
             && lp("moe_q4_bucket_down_nax_bk128_atomic", p_moe_dn_nax_bk128_at_)
+            && lp("moe_q4_bucket_gu_swiglu_nax_bk128_p136", p_moe_gu_nax_bk128_p136_)
+            && lp("moe_q4_bucket_down_nax_bk128_atomic_p136", p_moe_dn_nax_bk128_at_p136_)
             && lp("moe_init_sh_f32", p_moe_init_sh_f32_)
             && lp("moe_cast_f32_bf16", p_moe_cast_f32_)
             && lp("moe_gather_x_sorted", p_moe_gather_)
@@ -2051,9 +2136,9 @@ private:
         s_bkt_off_    = A.alloc(513ull * sizeof(uint32_t));
         s_bkt_sort_   = A.alloc((size_t)MAX_CHUNK * Qwen38Config::TOP_K * sizeof(uint32_t));
         s_bkt_tiles_  = A.alloc(8192ull * 8ull);
-        s_ind_gu_     = A.alloc(32ull);
-        s_ind_dn_     = A.alloc(32ull);
-        constexpr uint64_t MAX_DEC_B = 64ull; // Up to 16 concurrent slots x (K=3 + 1)!
+        s_ind_gu_     = A.alloc(64ull);
+        s_ind_dn_     = A.alloc(64ull);
+        constexpr uint64_t MAX_DEC_B = 128ull; // Up to 32 concurrent slots x (K=3 + 1) & K=63 PLD!
         s_logits_     = A.alloc(MAX_DEC_B * Qwen38Config::VOCAB_SIZE * sizeof(float));
         s_arg_val_    = A.alloc(MAX_DEC_B * 256ull * sizeof(float));
         s_arg_idx_    = A.alloc(MAX_DEC_B * 256ull * sizeof(int32_t));
@@ -2109,7 +2194,8 @@ private:
         if (q8_sg8_ && B >= 128u) {
             Q8NaxParams np{B, N, K, flags};
             uint64_t pa = mm_push_constants(ctx_, &np, sizeof(np));
-            MMPipeline* pq8 = (q8_bk128_ && (K & 127u) == 0u) ? p_gemm_q8_nax128_bk128_
+            MMPipeline* pq8 = (q8_bk128_ && (K & 127u) == 0u)
+                            ? (q8_p136_ ? p_gemm_q8_nax128_bk128_p136_ : p_gemm_q8_nax128_bk128_)
                             : (q8_sb8_ ? p_gemm_q8_nax128_sb8_ : p_gemm_q8_nax128_sg8_);
             mm_enc_set_pipeline(ctx_, pq8);
             mm_argtable_set_addr(at_, 0, x_addr);
@@ -2320,7 +2406,24 @@ private:
     void encode_hc_read(const GatedResidualWeights& hc, uint32_t B, bool has_inject,
                         uint64_t hc_addr = 0, int fuse_prev_mode = 0) {
         if (hc_addr == 0) hc_addr = s_hc_.gpu_addr;
-        if (fuse_prev_mode == 3) {
+        const bool did_fused_inj_proj = hc_fuse_inj_ && (B >= 128u) && (fuse_prev_mode != 2);
+        if (did_fused_inj_proj) {
+            uint32_t fl = ((fuse_prev_mode == 1 || fuse_prev_mode == 3) ? 1u : 0u)
+                        | ((fuse_prev_mode == 3) ? 2u : 0u)
+                        | (has_inject ? 4u : 0u);
+            HcFusedProjParams fp{B, fl, Qwen38Config::RMS_EPS};
+            uint64_t pa = mm_push_constants(ctx_, &fp, sizeof(fp));
+            mm_enc_set_pipeline(ctx_, p_hc_inj_norm_proj_1tg_);
+            mm_argtable_set_addr(at_, 0, hc_addr);
+            mm_argtable_set_addr(at_, 1, (fuse_prev_mode == 3) ? s_attn_fused_.gpu_addr : s_blk_out_.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_hc_inj_.gpu_addr);
+            mm_argtable_set_addr(at_, 3, hc.hc_norm.gpu_addr);
+            mm_argtable_set_addr(at_, 4, s_hc_norm_.gpu_addr);
+            mm_argtable_set_addr(at_, 5, has_inject ? hc.block_inject.gpu_addr : s_hc_norm_.gpu_addr);
+            mm_argtable_set_addr(at_, 6, pa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, 1, B, 1, 256, 1, 1);
+        } else if (fuse_prev_mode == 3) {
             HcInjectNormParams inp{B, 1u, Qwen38Config::RMS_EPS};
             uint64_t pa = mm_push_constants(ctx_, &inp, sizeof(inp));
             mm_enc_set_pipeline(ctx_, p_hc_inj_f32_norm_);
@@ -2397,7 +2500,7 @@ private:
 
         // Prefill NAX path (B >= 17)
         encode_q8_linear(s_hc_norm_.gpu_addr, hc.mix_down, s_hc_down_.gpu_addr, B, Qwen38Config::HC_LOWRANK, Qwen38Config::HC_H, 2u);
-        if (has_inject) {
+        if (has_inject && !did_fused_inj_proj) {
             uint64_t pa = mm_push_constants(ctx_, &B, sizeof(B));
             mm_enc_set_pipeline(ctx_, hc_inj_1tg_ ? p_hc_inj_proj_1tg_ : p_hc_inj_proj_);
             mm_argtable_set_addr(at_, 0, s_hc_norm_.gpu_addr);
@@ -2411,7 +2514,7 @@ private:
 
         if (hc_nax_db_ && B >= 16u) {
             uint64_t upa = mm_push_constants(ctx_, &B, sizeof(B));
-            mm_enc_set_pipeline(ctx_, hc_sb8_ ? p_hc_mix_up_red_nax64_sb_ : p_hc_mix_up_red_nax64_);
+            mm_enc_set_pipeline(ctx_, hc_sb8_ ? (hc_p72_ ? p_hc_mix_up_red_nax64_sb_p72_ : p_hc_mix_up_red_nax64_sb_) : p_hc_mix_up_red_nax64_);
             mm_argtable_set_addr(at_, 0, s_hc_down_.gpu_addr);
             mm_argtable_set_addr(at_, 1, s_hc_norm_.gpu_addr);
             mm_argtable_set_addr(at_, 2, hc.mix_up.w.gpu_addr);
@@ -2641,7 +2744,7 @@ private:
                                Qwen38Config::GDN_FUSED_DIM, Qwen38Config::GDN_QKV_DIM + Qwen38Config::GDN_Z_DIM,
                                (uint32_t)gs.cur, 1.0f / std::sqrt((float)Qwen38Config::GDN_DK)};
                 uint64_t wpa = mm_push_constants(ctx_, &wp, sizeof(wp));
-                mm_enc_set_pipeline(ctx_, gdn_wy_v2_ ? p_gdn_wy_prep32_v2_ : (gdn_dd32_ ? p_gdn_wy_prep32f_ : p_gdn_wy_prep_));
+                mm_enc_set_pipeline(ctx_, gdn_wy_v2_ ? (gdn_p136_ ? p_gdn_wy_prep32_v2_p136_ : p_gdn_wy_prep32_v2_) : (gdn_dd32_ ? p_gdn_wy_prep32f_ : p_gdn_wy_prep_));
                 mm_argtable_set_addr(at_, 0, s_gdn_conv_.gpu_addr + conv_off);
                 mm_argtable_set_addr(at_, 1, s_attn_fused_.gpu_addr + fused_off);
                 mm_argtable_set_addr(at_, 2, gw.A_log.gpu_addr);
@@ -2657,7 +2760,7 @@ private:
                 mm_enc_dispatch_tg(ctx_, n_chunks, Qwen38Config::GDN_NV, 1, 128, 1, 1);
                 mm_enc_barrier(ctx_);
 
-                mm_enc_set_pipeline(ctx_, gdn_dv16_ ? p_gdn_wy_scan32dv16_ : (gdn_dd32_ ? p_gdn_wy_scan32dd_ : p_gdn_wy_scan_));
+                mm_enc_set_pipeline(ctx_, gdn_dv16_ ? p_gdn_wy_scan32dv16_ : (gdn_dd32_ ? (gdn_p136_ ? p_gdn_wy_scan32dd_p136_ : p_gdn_wy_scan32dd_) : p_gdn_wy_scan_));
                 mm_argtable_set_addr(at_, 0, s_wy_W_.gpu_addr);
                 mm_argtable_set_addr(at_, 1, s_wy_U_.gpu_addr);
                 mm_argtable_set_addr(at_, 2, s_wy_Q_.gpu_addr);
@@ -3028,7 +3131,7 @@ private:
 
                     Qsa4TokSpParams sp2{sp_n, sp_pad, Qwen38Config::QSA_FUSED_DIM, n_blk2, scale};
                     uint64_t sp2a = mm_push_constants(ctx_, &sp2, sizeof(sp2));
-                    mm_enc_set_pipeline(ctx_, p_qsa_sdpa_nax2_sp_);
+                    mm_enc_set_pipeline(ctx_, (qsa_r7_mode_ >= 1) ? p_qsa_sdpa_nax2_sp_p136_ : p_qsa_sdpa_nax2_sp_);
                     mm_argtable_set_addr(at_, 0, s_moe_out_.gpu_addr);
                     mm_argtable_set_addr(at_, 1, s_attn_fused_.gpu_addr + sp_fused_off);
                     mm_argtable_set_addr(at_, 2, qc.k_cache.gpu_addr);
@@ -3294,6 +3397,94 @@ private:
             mm_enc_dispatch_tg(ctx_, Qwen38Config::H / 8u, 1, 1, 128, 1, 1);
             mm_enc_barrier(ctx_);
             return;
+        } else if (moe_2b_ && B >= moe_2b_min_b_ && B <= 128u) {
+            // Move 37 R7: 2-Bucket Concurrent Wave MoE (c<=split_c zero-barrier ver + c>split_c Direct-Gather BM=16 NAX!)
+            FusedRouter2BParams fr2{B, Qwen38Config::NUM_EXPERTS, Qwen38Config::TOP_K, Qwen38Config::MOE_FUSED_DIM, moe_2b_split_c_};
+            uint64_t fr2a = mm_push_constants(ctx_, &fr2, sizeof(fr2));
+            mm_enc_set_pipeline(ctx_, p_router_bkt_2b_);
+            mm_argtable_set_addr(at_, 0, s_moe_fused_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, s_router_ids_.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_router_w_.gpu_addr);
+            mm_argtable_set_addr(at_, 3, s_bkt_off_.gpu_addr);
+            mm_argtable_set_addr(at_, 4, s_bkt_sort_.gpu_addr);
+            mm_argtable_set_addr(at_, 5, s_bkt_tiles_.gpu_addr);
+            mm_argtable_set_addr(at_, 6, s_ind_gu_.gpu_addr);
+            mm_argtable_set_addr(at_, 7, s_ind_dn_.gpu_addr);
+            mm_argtable_set_addr(at_, 8, fr2a);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, 1, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            // Wave 1: sh_down + Bucket A (ver c<=4) + Bucket B (direct-gather NAX16 c>=5) ALL CONCURRENT before 1 barrier!
+            encode_q8_linear(s_sh_mid_.gpu_addr, mw.sh_down, s_sh_out_.gpu_addr, B, Qwen38Config::H, Qwen38Config::SH_INTER, 0u);
+
+            MoeBucketParams mgu{Qwen38Config::TOP_K, Qwen38Config::MOE_INTER, Qwen38Config::H};
+            uint64_t mgupa = mm_push_constants(ctx_, &mgu, sizeof(mgu));
+            mm_argtable_set_addr(at_, 0, s_x_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, s_bkt_off_.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_bkt_sort_.gpu_addr);
+            mm_argtable_set_addr(at_, 3, s_bkt_tiles_.gpu_addr);
+            mm_argtable_set_addr(at_, 4, mw.sw_gate.w.gpu_addr);
+            mm_argtable_set_addr(at_, 5, mw.sw_gate.s.gpu_addr);
+            mm_argtable_set_addr(at_, 6, mw.sw_gate.b.gpu_addr);
+            mm_argtable_set_addr(at_, 7, mw.sw_up.w.gpu_addr);
+            mm_argtable_set_addr(at_, 8, mw.sw_up.s.gpu_addr);
+            mm_argtable_set_addr(at_, 9, mw.sw_up.b.gpu_addr);
+            mm_argtable_set_addr(at_, 10, s_moe_mid_.gpu_addr);
+            mm_argtable_set_addr(at_, 11, mgupa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_set_pipeline(ctx_, p_moe_gu_ver_);
+            mm_enc_dispatch_tg_indirect(ctx_, s_ind_gu_.gpu_addr, 128u, 1, 1);
+            mm_enc_set_pipeline(ctx_, p_moe_hot_gu_nax16_);
+            mm_enc_dispatch_tg_indirect(ctx_, s_ind_gu_.gpu_addr + 16ull, 128u, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            // Wave 2: Bucket A down (ver c<=4) + Bucket B down (direct-gather NAX16 c>=5) ALL CONCURRENT before 1 barrier!
+            MoeBucketParams mdn{Qwen38Config::TOP_K, Qwen38Config::H, Qwen38Config::MOE_INTER};
+            uint64_t mdnpa = mm_push_constants(ctx_, &mdn, sizeof(mdn));
+            mm_argtable_set_addr(at_, 0, s_moe_mid_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, s_bkt_off_.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_bkt_sort_.gpu_addr);
+            mm_argtable_set_addr(at_, 3, s_bkt_tiles_.gpu_addr);
+            mm_argtable_set_addr(at_, 4, mw.sw_down.w.gpu_addr);
+            mm_argtable_set_addr(at_, 5, mw.sw_down.s.gpu_addr);
+            mm_argtable_set_addr(at_, 6, mw.sw_down.b.gpu_addr);
+            mm_argtable_set_addr(at_, 7, s_moe_out_.gpu_addr);
+            mm_argtable_set_addr(at_, 8, mdnpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_set_pipeline(ctx_, p_moe_dn_ver_);
+            mm_enc_dispatch_tg_indirect(ctx_, s_ind_dn_.gpu_addr, 128u, 1, 1);
+            mm_enc_set_pipeline(ctx_, p_moe_hot_dn_nax16_);
+            mm_enc_dispatch_tg_indirect(ctx_, s_ind_dn_.gpu_addr + 16ull, 128u, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            if (!defer_combine_to_next_hc) {
+                MoeQ4Params cp{B, Qwen38Config::TOP_K, Qwen38Config::H, 0u};
+                uint64_t cpa = mm_push_constants(ctx_, &cp, sizeof(cp));
+                if (moe_comb_u2_) {
+                    mm_enc_set_pipeline(ctx_, p_moe_comb_u2_);
+                    mm_argtable_set_addr(at_, 0, s_moe_out_.gpu_addr);
+                    mm_argtable_set_addr(at_, 1, s_router_w_.gpu_addr);
+                    mm_argtable_set_addr(at_, 2, s_sh_out_.gpu_addr);
+                    mm_argtable_set_addr(at_, 3, s_sh_gate_.gpu_addr);
+                    mm_argtable_set_addr(at_, 4, s_blk_out_.gpu_addr);
+                    mm_argtable_set_addr(at_, 5, cpa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, B, 1, 1, 320, 1, 1);
+                } else {
+                    mm_enc_set_pipeline(ctx_, p_moe_comb_fast_);
+                    mm_argtable_set_addr(at_, 0, s_moe_out_.gpu_addr);
+                    mm_argtable_set_addr(at_, 1, s_router_w_.gpu_addr);
+                    mm_argtable_set_addr(at_, 2, s_sh_out_.gpu_addr);
+                    mm_argtable_set_addr(at_, 3, s_sh_gate_.gpu_addr);
+                    mm_argtable_set_addr(at_, 4, s_blk_out_.gpu_addr);
+                    mm_argtable_set_addr(at_, 5, cpa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
+                }
+                mm_enc_barrier(ctx_);
+            }
+            return;
         } else {
             const bool use_nax = (B >= moe_nax_min_b_);
             const bool use_bm128 = use_nax && moe_bm128_ && (B >= 1024u);
@@ -3305,7 +3496,7 @@ private:
             const uint32_t n_tiles_gu = use_nax ? (Qwen38Config::MOE_INTER / 32u) : (Qwen38Config::MOE_INTER / 8u);
             const uint32_t n_tiles_dn = use_nax ? (Qwen38Config::H / 64u)         : (Qwen38Config::H / 8u);
 
-            if (B <= 64u) {
+            if (B <= 128u) {
                 FusedRouterBucketParams frp{B, Qwen38Config::NUM_EXPERTS, Qwen38Config::TOP_K, Qwen38Config::MOE_FUSED_DIM,
                                             n_tiles_gu, n_tiles_dn, tile_m};
                 uint64_t frpa = mm_push_constants(ctx_, &frp, sizeof(frp));
@@ -3374,7 +3565,7 @@ private:
             if (use_bm128)     p_gu = p_moe_gu_nax128_;
             else if (use_db64) p_gu = p_moe_gu_nax_db_;
             else if (use_sg8)  p_gu = p_moe_gu_nax_sg8_;
-            else if (use_v2 && moe_bk128_) p_gu = p_moe_gu_nax_bk128_;
+            else if (use_v2 && moe_bk128_) p_gu = moe_p136_ ? p_moe_gu_nax_bk128_p136_ : p_moe_gu_nax_bk128_;
             else if (use_v2)   p_gu = p_moe_gu_nax_v2_;
             else if (use_nax)  p_gu = p_moe_gu_nax_;
             mm_enc_set_pipeline(ctx_, p_gu);
@@ -3408,7 +3599,7 @@ private:
             if (use_atomic_f32) {
                 MoeBucketParams mdn{Qwen38Config::TOP_K, Qwen38Config::H, Qwen38Config::MOE_INTER};
                 uint64_t mdnpa = mm_push_constants(ctx_, &mdn, sizeof(mdn));
-                mm_enc_set_pipeline(ctx_, moe_bk128_ ? p_moe_dn_nax_bk128_at_ : p_moe_dn_nax_at_);
+                mm_enc_set_pipeline(ctx_, moe_bk128_ ? (moe_p136_ ? p_moe_dn_nax_bk128_at_p136_ : p_moe_dn_nax_bk128_at_) : p_moe_dn_nax_at_);
                 mm_argtable_set_addr(at_, 0, s_moe_mid_.gpu_addr);
                 mm_argtable_set_addr(at_, 1, s_bkt_off_.gpu_addr);
                 mm_argtable_set_addr(at_, 2, s_bkt_sort_.gpu_addr);
@@ -3520,7 +3711,7 @@ private:
                 encode_qsa_layer(L.qsa, (uint32_t)L.qsa_idx, false, slot_ids, start_pos, n_slots, k_per_slot, tree_br0_len, tree_fork_pos);
             }
             encode_hc_read(L.mlp_hc, B, true, 0, 1);
-            bool next_can_fuse_moe = (B >= 2u && B < moe_nax_min_b_ && (B <= 64u || prefill_fuse_moe_)) && !(i == 0u && w_.ple.loaded) && !(i == Qwen38Config::NUM_LAYERS - 1u && finalize_last_inject);
+            bool next_can_fuse_moe = (B >= 2u && ((moe_2b_ && B >= moe_2b_min_b_ && B <= 128u) || (B < moe_nax_min_b_ && (B <= 64u || prefill_fuse_moe_)))) && !(i == 0u && w_.ple.loaded) && !(i == Qwen38Config::NUM_LAYERS - 1u && finalize_last_inject);
             bool next_can_fuse_f32 = (B >= 256u && B >= moe_nax_min_b_ && moe_atomic_f32_ && !next_can_fuse_moe) && !(i == 0u && w_.ple.loaded) && !(i == Qwen38Config::NUM_LAYERS - 1u && finalize_last_inject);
             encode_moe(L.moe, B, next_can_fuse_moe, next_can_fuse_f32);
             pending_inject_mode = next_can_fuse_moe ? 2 : (next_can_fuse_f32 ? 3 : 1);
@@ -3779,7 +3970,7 @@ private:
                 mm_enc_barrier(ctx_);
             }
             encode_hc_read(L.mlp_hc, B_tot, true, 0, 1);
-            bool next_can_fuse_moe = (B_tot >= 2u && B_tot < moe_nax_min_b_ && (B_tot <= 64u || prefill_fuse_moe_)) && !(i == 0u && w_.ple.loaded);
+            bool next_can_fuse_moe = (B_tot >= 2u && ((moe_2b_ && B_tot >= moe_2b_min_b_ && B_tot <= 128u) || (B_tot < moe_nax_min_b_ && (B_tot <= 64u || prefill_fuse_moe_)))) && !(i == 0u && w_.ple.loaded);
             bool next_can_fuse_f32 = (B_tot >= 256u && B_tot >= moe_nax_min_b_ && moe_atomic_f32_ && !next_can_fuse_moe) && !(i == 0u && w_.ple.loaded);
             encode_moe(L.moe, B_tot, next_can_fuse_moe, next_can_fuse_f32);
             pending_inject_mode = next_can_fuse_moe ? 2 : (next_can_fuse_f32 ? 3 : 1);

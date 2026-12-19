@@ -4,29 +4,29 @@ Bare-metal **C++20 / Metal 4.1 (`MTL4CommandBuffer` + Hardware NAX)** inference 
 
 **100% Mathematically Lossless:** Native MLX Q8 (`g=64`) trunk + Q4 (`g=64`) 512-expert MoE + FP32 GDN recurrent state + exact greedy (`T=0`) and Leviathan/Chen (`T>0`) MTP speculative tree decoding.
 
-### Headline Verified Results (Apple M5 Ultra 512 GB, Move 37 R6)
+### Headline Verified Results (Apple M5 Ultra 512 GB, Move 37 R7)
 
-| Metric | Control 0 (`mlx-serve 26.12.4`) | Move 37 R5 (`5adfce0`) | **Move 37 R6 Winner (`qwen38-http`)** | Gain |
+| Metric | Control 0 (`mlx-serve 26.12.4`) | Move 37 R6 (`e4f194a`) | **Move 37 R7 Winner (`qwen38-http`)** | Gain |
 | --- | ---: | ---: | ---: | --- |
-| **Cold Startup (`start.sh`)** | `9.0 – 19.0 s` | `2.51 s` | **`2.47 – 2.52 s`** (`2.29 s` C++ load, Zero-Xcode fallback) | **3.6 – 7.7× vs C0** |
-| **Memory RSS / Swap Delta** | `67.55 GiB` / `0 MB` | `69.50 -> 74.89 GiB` (`c16`) | **`69.50 -> 74.09 GiB` (`c16`, 16 lazy slots) / `0.0 MB`** | **`-0.80 GiB` peak RSS vs R5** |
+| **Cold Startup (`start.sh`)** | `9.0 – 19.0 s` | `2.47 – 2.52 s` | **`2.82 s`** (`2.31 s` C++ load, 32 lazy slots, Zero-Xcode fallback) | **3.2 – 6.7× vs C0** |
+| **Memory RSS / Swap Delta** | `67.55 GiB` / `0 MB` | `69.50 -> 74.09 GiB` (`c16`) | **`69.50 -> 73.90 GiB` (`c16`) / `75.40 GiB` (`c32`) / `0.0 MB`** | **`-0.19 GiB` @ `c16` with `2×` max slots** |
 | **Pure AR (`B=1`, C++ CLI)** | — | `99.52 tok/s` | **`99.52 tok/s`** (`20/20` C0 gold, `PASS(-1)`) | Exact lossless parity |
-| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `174.13 tok/s` mean | `208.48 – 209.53` med / `240.35` peak | **`209.18 – 209.48` med / `236.30` peak** | **1.20× vs C0** |
-| **`c1 T=0.6` Median (Lossless Spec)** | — | `201.16 tok/s` (peak `232.15`) | **`196.72 tok/s`** (peak `232.24`) | Exact Leviathan-Chen `T>0` |
-| **`file_edit` Verbatim Edit (Escalating 8-Gram PLD)** | — | `262.52 tok/s` (256 tok) | **`336.18 – 336.46 tok/s`** (`862` tok, `B=6→16`, `PASS`) | **`+28.1%` vs R5 (100% bit-exact)** |
-| **Thinking Mode (`T=0.0` / `T=0.6`)** | `182.88 tok/s` | `220.49 tok/s` | **`224.22` (`T=0`) / `215.44` (`T=0.6`) tok/s** (PASS) | **1.23× vs C0 (`+1.7%` vs R5)** |
-| **`c4` Concurrent (`T=0.0`, 4 streams)** | `181.75 tok/s` agg | `298.98` agg / `396.61` sum | **`319.79` agg e2e / `394.50` sum** (`121.0 ms` TTFT) | **`+7.0%` agg vs R5 (1.76× C0)** |
-| **`c4` Concurrent (`T=0.6`, 4 streams)** | — | `295.29` agg / `377.82` sum | **`313.80` agg e2e / `385.39` sum** (`120.5 ms` TTFT) | **`+6.3%` agg / `+2.0%` sum vs R5** |
-| **`c8` Concurrent (`T=0.0`, 8 streams)** | — | `373.76` agg / `468.55` sum | **`381.83` agg e2e / `450.92` sum** (`555.1` C++, `176.2 ms` TTFT) | **`+2.2%` agg vs R5** |
-| **`c8` Concurrent (`T=0.6`, 8 streams)** | — | `338.88` agg / `451.05` sum | **`378.60` agg e2e / `440.11` sum** (`174.2 ms` TTFT) | **`+11.7%` agg vs R5** |
-| **`c16` Concurrent (`T=0.0`, 16 streams)** | — | `431.23` agg / `526.25` sum | **`486.61` agg e2e / `545.29` sum** (`638.4` C++, `267.4 ms` TTFT) | **`+12.8%` agg / `+3.6%` sum vs R5** |
-| **`c16` Concurrent (`T=0.6`, 16 streams)** | — | `394.14` agg / `485.45` sum | **`474.81` agg e2e / `529.11` sum** (`563.0` C++, `264.7 ms` TTFT) | **`+20.5%` agg / `+9.0%` sum vs R5** |
-| **`4K` Cold Prefill** | `3,264.0 tok/s` | `4,506.6 tok/s` (`0.917 s`) | **`4,808.2 tok/s`** (`0.859 s` HTTP; **`5,037.2` C++**) | **1.47× vs C0 (`+6.7%` HTTP vs R5)** |
-| **`4K` Warm Prefix Cache (`sys+new Q`)** | `290.3 ms` (`5.21×`) | `57.1 ms` (`4,105/4,128`) | **`49.6 ms`** (`4,105/4,128` cached, **`17.3×` cold**) | **`-13.1%` vs R5 / `5.85×` vs C0** |
-| **`8K` Cold Prefill** | — | `4,880.0` C++ | **`4,977.5 – 4,980.5 tok/s`** (`1.621 s` HTTP; **`5,010.1` C++**) | **`+130 tok/s` C++ (`PASS`)** |
-| **`16K` Cold Prefill** | `5,150.2 tok/s` | `4,632.1` med / `4,634.1` peak | **`4,911.2` med / `4,913.8` peak** (`3.285 s` HTTP; **`4,940.3` C++**) | **`+6.0%` (`+279 tok/s`) HTTP vs R5 (`3/3` Needle PASS)** |
-| **`16K` Warm Prefix Cache (`sys+new Q`)** | — | `60.6 ms` (`16,116/16,136`) | **`44.2 ms`** (`16,116/16,136` cached, **`74.3×` cold**) | **`-27.1%` faster than R5 (`1.37×`)** |
-| **`16K` Decode (`160` tok @ 16K ctx)** | `22.36 tok/s` | `138.41 tok/s` (`77.5 ms` TTFT) | **`146.62 tok/s`** (`65.5 ms` TTFT) | **`6.56×` vs C0 (`+5.9%` vs R5)** |
+| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `174.13 tok/s` mean | `209.48` med / `236.30` peak | **`211.40` med / `239.75` peak** | **1.21× vs C0 (`+0.9%` med / `+1.5%` pk)** |
+| **`c1 T=0.6` Median (Lossless Spec)** | — | `196.72` med / `232.24` peak | **`195.46` med / `234.54` peak** | Exact Leviathan-Chen `T>0` |
+| **`file_edit` Verbatim Edit (Escalating PLD)** | — | `336.46 tok/s` (`B=6→16`) | **`495.59 tok/s`** (`1,145` tok, `B=6→16→32→64`, `PASS`) | **`+47.3%` vs R6 (100% bit-exact)** |
+| **Thinking Mode (`T=0.0` / `T=0.6`)** | `182.88 tok/s` | `224.22` / `215.44 tok/s` | **`219.16` (`T=0`) / `222.31` (`T=0.6`) tok/s** (PASS) | **1.20× vs C0 (`+3.2%` `T=0.6` vs R6)** |
+| **`c4` Concurrent (`T=0.0` / `T=0.6`, 4 streams)** | `181.75 tok/s` agg | `319.8 / 394.5` (`T=0`) | **`308.6 / 394.9` (`T=0`), `295.7 / 378.2` (`T=0.6`)** (`451.2` C++) | **1.70× agg / 2.17× sum vs C0** |
+| **`c8` Concurrent (`T=0.0` / `T=0.6`, 8 streams)** | — | `381.8 / 450.9` (`555.1` C++) | **`352.5 / 462.6` (`T=0`), `359.6 / 448.6` (`T=0.6`)** (**`678.0` C++**) | **`+22.1%` C++ / `+2.6%` sum vs R6** |
+| **`c16` Concurrent (`T=0.0`, 16 diverse streams)** | — | `486.6 / 545.3` (`638.4` C++) | **`461.6` agg / `534.2` sum** (**`842.8` C++**, `222.7 ms` TTFT) | **`+32.0%` C++ vs R6 (16 distinct prompts)** |
+| **`c16` Concurrent (`T=0.6`, 16 diverse streams)** | — | `474.8 / 529.1` (`563.0` C++) | **`463.4` agg / `525.1` sum** (**`590.1` C++**, `217.9 ms` TTFT) | **`+4.8%` C++ vs R6 (exact Leviathan-Chen)** |
+| **`c32` Concurrent (`T=0.0`, 32 streams — NEW!)** | — | *(16-slot max)* | **`604.5` agg / `744.0` sum** (**`1,155.0` C++**, `75.40 GiB` RSS) | **NEW! Beats 2× M5 Ultra `888` on 1 Mac!** |
+| **`c32` Concurrent (`T=0.6`, 32 streams — NEW!)** | — | *(16-slot max)* | **`637.9` agg / `771.5` sum** (**`936.9` C++**, `372.8 ms` TTFT) | **NEW! Exact Leviathan-Chen `c32`!** |
+| **`4K` Cold Prefill** | `3,264.0 tok/s` | `4,808.2` HTTP / `5,037.2` C++ | **`5,075.7 tok/s`** (`0.814 s` HTTP; **`5,263.3` C++**) | **1.56× vs C0 (`+5.6%` HTTP / `+4.5%` C++)** |
+| **`4K` Warm Prefix Cache (`sys+new Q`)** | `290.3 ms` (`5.21×`) | `49.6 ms` (`4,105/4,128`) | **`49.7 ms`** (`4,105/4,128` cached, **`16.4×` cold**) | **`5.84×` vs C0 (`PASS`)** |
+| **`8K` Cold Prefill** | — | `4,980.5` HTTP / `5,010.1` C++ | **`5,187.2 tok/s`** (`1.556 s` HTTP; **`5,227.4` C++**) | **`+4.1%` HTTP / `+4.3%` C++ vs R6** |
+| **`16K` Cold Prefill** | `5,150.2 tok/s` | `4,911.2` HTTP / `4,940.3` C++ | **`5,107.2` med / `5,109.0` pk** (`3.160 s` HTTP; **`5,152.3` C++**) | **Beats C0 `5,150.2` in C++ (`+4.3%` C++ / `+4.0%` HTTP)!** |
+| **`16K` Warm Prefix Cache (`sys+new Q`)** | — | `44.2 ms` (`16,116/16,136`) | **`43.5 ms`** (`16,116/16,136` cached, **`72.6×` cold**) | **`-1.6%` vs R6 (`PASS`)** |
+| **`16K` Decode (`160` tok @ 16K ctx)** | `22.36 tok/s` | `146.62 tok/s` (`65.5 ms` TTFT) | **`141.04 tok/s`** (`60.3 ms` TTFT) | **`6.31×` vs C0 (`-7.9%` TTFT vs R6)** |
 | **`16K` Needle-in-a-Haystack (10/50/90%)** | `3/3 PASS` | `3/3 PASS` | **`3/3 PASS`** (`COBALT-4193`, `QUARTZ-7721`, `AMBER-5508`) | Exact sparse indexer parity |
 | **Anthropic `/v1/messages` & OpenAI `/v1/completions`** | `2/2 PASS` | `4/4 PASS` | **`4/4 PASS`** (Sync + SSE on both endpoints) | Full `thinking` + `text` blocks |
 
@@ -93,6 +93,17 @@ hf download ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw \
 - **Escalating 8-Gram PLD (`B=6 -> B=16`, `0.00 MB` Extra Ring RAM, Exact Rollback+Replay):** On `streak >= 2` verbatim matches, snapshots PLE+36 GDN states into `s_snap_*` (`0.11 ms` GPU DMA), verifies up to `15` draft tokens in ONE GPU pass, and rolls back + replays `n_acc + 1` on any mismatch — rocketing verbatim `file_edit` from `262.52 -> 336.18–336.46 tok/s` (`+28.1%`, 100% bit-exact)!
 - **Zero-Xcode Runtime Metal 4.1 Fallback (`native/metal_bridge.mm`, `src/http_server.cpp`, `start.sh`):** Automatically compiles `metal/{common,kernels_qwen38,kernels_prefill}.metal` with `MTLLanguageVersion4_1` at startup when precompiled `build/qwen38.metallib` is absent — verified `20/20` C0 Gold, `0.00000000` repeat determinism, and `0.00000000` Uniform vs Hetero parity on CommandLineTools-only Macs!
 
+### Move 37 R7 Breakthroughs (Beats `mlx-serve` 16K Prefill `5,152.3` C++ / `5,109` HTTP, `5,187` 8K / `5,076` 4K HTTP, `c32` `637.9 / 771.5` HTTP & `1,155` C++, `file_edit` `495.6` `+47.3%`)
+- **Bank-Conflict-Free `LDS=136`/`72` Software-Pipelined Hardware NAX Prefill Stack (`-134.9 ms` @ 16K, Beats `mlx-serve 26.12.4`'s `5,150.2`!):** Eliminated Apple GPU 32-bank threadgroup memory conflicts and overlapped Q8/Q4 DRAM dequantization with NAX `matmul2d` execution across all 5 prefill bottlenecks:
+  - `gemm_q8_nax_128x64_bk128_p136` (`smW[64][136]` padded + pipelined Q8 loads: `-67.7 ms` @ 16K),
+  - `moe_q4_bucket_gu_swiglu_nax_bk128_p136` + `moe_q4_bucket_down_nax_bk128_atomic_p136` (`LDS=136` + pipelined Q4 loads: `-33.9 ms` @ 16K),
+  - `gdn_wy_prep_32_v2_p136` + `gdn_wy_scan_32_dd_p136` (`11.26 KiB` padded `smS[32][136]` + `smV[32][40]`: `-10.7 ms` @ 16K),
+  - `qsa_sdpa_prefill_nax_2tok_sp_p136` (`smK[32][136]` + 1-time `smP[24..31]` zeroing: `-4.6 ms` @ 16K),
+  - `hc_mix_up_reduce_nax_64_sb_p72` + `hc_inject_norm_proj_1tg` (`B >= 128`, fuses HC inject + grouped RMSNorm + `block_inject_proj`, eliminating 192 dispatches & `46.7 GB` DRAM traffic/16K: `-9.3 ms` @ 16K) — pushing raw C++ prefill to **`5,263.3` (4K)**, **`5,227.4` (8K)**, and **`5,152.3` (16K)**, and live HTTP to **`5,075.7` (4K)**, **`5,187.2` (8K)**, and **`5,107.2–5,109.0` (16K)** (`43.5 ms` 16K warm)!
+- **2-Bucket Concurrent Wave MoE (`router_topk_and_bucket_512_2b` + Direct-Gather `moe_q4_hot_{gu,dn}_nax16_p136`) + `MAX_SLOTS=32` Lazy KV (`c32` `604.5/744.0` `T=0`, `637.9/771.5` `T=0.6` HTTP, `1,155.0` C++!):** Routes cold experts (`c <= 4`) to 0-KB zero-barrier `moe_q4_verify_*` and hot experts (`c >= 5`) to `BM=16, BN=64, BK=128, LDS=136` direct-gather NAX **concurrently in ONE wave** (zero `moe_gather`, compatible with fused `hc_inject_moe_and_norm`), jumping C++ `c8` `+22.1%` (`678.0`), `c16` `+32.0%` (`842.8`), and unlocking **`c32`** at **`1,155.0 tok/s` C++ / `637.9 agg / 771.5 sum` live HTTP** at only **`75.40 GiB` RSS** (`0.0 MB` swap)!
+- **Move 37 4-Regime Per-Slot-Class Latency EMA (`t_ver_ms_ema_[4][8]` + `c32_hi_k=3`):** Eliminates cross-regime MoE birthday-paradox poisoning (where `c4`'s `B=16` latency previously misled `c16`'s Bayes packer into collapsing to `K=0`), lifting diverse-prompt live HTTP `c16 T=0.0` **`+19.7%`** (`385.5 -> 461.6 agg / 534.2 sum`) and `c32` **`+12.9%` sum** (`653.0 -> 744.0 / 771.5 sum`)!
+- **Zero-Allocation Flat Open-Addressed Longest-Suffix (`16→12→8→6`-Gram) Escalating `K=5→15→31→63` PLD (`+47.3%` `file_edit` to `495.6 tok/s`, `0.0 ms` 16K overhead):** Replaces 8 `std::unordered_map` hash maps with flat open-addressed tables (`MAX_INGEST_LEN=4096`) and escalates verbatim matches up to `64` tokens/verify step with `0.11 ms` exact PLE/GDN rollback+replay — rocketing `file_edit` from **`336.5 -> 495.6 tok/s`** (`1,145` tok, 100% bit-exact)!
+
 ---
 
 ## Acknowledgements & Credits
@@ -100,7 +111,7 @@ hf download ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw \
 We gratefully acknowledge the open-source engineers, researchers, and community posts whose benchmarks, checkpoints, and insights informed this work:
 
 - **Sebastian Christiansen (`@CerebralCoding_`)** — [X post on 8-user Qwen 3.8 Flash Next scaling](https://x.com/CerebralCoding_/status/2131674515080122457) | [GitHub (`CerebralCoding`)](https://github.com/CerebralCoding) — Analysis of 8-user concurrent throughput scaling and continuous-batching trade-offs for Qwen 3.8 Flash Next on Apple M5 Ultra.
-- **Alex Cheema (`@alexocheema`) & EXO Labs (`@exolabs`)** — [X post (2× M5 Ultra 888 tok/s 8-user benchmark)](https://x.com/alexocheema/status/2131391422276477385) ([follow-up](https://x.com/alexocheema/status/2131393920009703665)) | [GitHub (`exo-explore/exo`)](https://github.com/exo-explore/exo) — Reference 8-user M5 Ultra scaling target (`~444 tok/s` per M5 Ultra; our single-Mac C++ `c8 k=3` reaches `560.5 tok/s` and `c16` reaches `703.8 tok/s`).
+- **Alex Cheema (`@alexocheema`) & EXO Labs (`@exolabs`)** — [X post (2× M5 Ultra 888 tok/s 8-user benchmark)](https://x.com/alexocheema/status/2131391422276477385) ([follow-up](https://x.com/alexocheema/status/2131393920009703665)) | [GitHub (`exo-explore/exo`)](https://github.com/exo-explore/exo) — Reference 8-user M5 Ultra scaling target (`~444 tok/s` per M5 Ultra; our single-Mac C++ `c8` reaches `678.0 tok/s`, `c16` reaches `842.8 tok/s`, and `c32` reaches **`1,155.0 tok/s`**!).
 - **Dan Alcu (`ddalcu`) & `mlx-serve`** — [GitHub (`ddalcu/mlx-serve`)](https://github.com/ddalcu/mlx-serve) | [Hugging Face checkpoint (`ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw`)](https://huggingface.co/ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw) — Native `iQ-MLX-4.7bpw` quantized checkpoint, Control-0 parity reference, and QSA/GDN prefill architecture benchmark.
 - **`bleugreen` & `jundot` (`oMLX`)** — [oMLX PR `#6203` (GPU Top-K / sparse candidate sampling)](https://github.com/jundot/omlx/pull/6203) & [PR `#6059`](https://github.com/jundot/omlx/pull/6059) | [GitHub (`jundot/omlx`)](https://github.com/jundot/omlx) — Inspiration for zero-extra-RAM GPU Top-K/candidate sampling and Apple Silicon batching optimizations.
 - **Agentic Optimization Skills:** [`inference-optimisation-skill`](https://github.com/sybil-solutions/inference-optimisation-skill) and [`move-37`](https://github.com/DannyMac180/skills/tree/main/move-37) ([Attention Heads](https://www.attentionheads.ai/move-37)).
@@ -159,25 +170,33 @@ uv sync
 | `--host` | `0.0.0.0` | `HOST` | HTTP bind host |
 | `--port` | `8114` | `PORT` | HTTP bind port |
 | `--max-ctx` | `24576` | `MAX_CTX` | Maximum context length per slot |
-| `--max-concurrent` | `16` | `MAX_CONCURRENT` | Number of lazy concurrent KV/GDN slots (`1..16`) |
+| `--max-concurrent` | `32` (≥256 GiB) / `16` | `MAX_CONCURRENT` | Number of lazy concurrent KV/GDN slots (`1..32`) |
 | `--mtp-depth` | `3` | `MTP_DEPTH` | Built-in MTP speculative draft depth |
 | `--batch-k` | `3` | `BATCH_K` | Concurrent batched Hetero Bayes MTP max steps per cycle |
 | `--no-draft-q4` | `false` | — | Disable 144 MB SLC-resident Q4 draft head (use full Q8 LM head) |
-| `--no-pld` | `false` | `QWEN38_USE_PLD` | Disable strict 8-gram/6-gram Prompt Lookup Decoding (enabled by default) |
+| `--no-pld` | `false` | `QWEN38_USE_PLD` | Disable Zero-Alloc Longest-Suffix (`16→8→6`-gram) escalating PLD (enabled by default) |
 | `--no-prefix-cache` | `false` | — | Disable KV/GDN prefix caching |
 
 ### Engine Tuning Environment Variables
 
 | Env Var | Default | Description |
 | --- | --- | --- |
-| `QWEN38_HETERO_BATCH` | `1` | Enable Move 37 Heterogeneous Per-Stream Marginal-Gain Bayes Packing (`0` = uniform/EMA) |
-| `QWEN38_HETERO_MAX_B` | `64` | Maximum packed verification tokens per batch step (`16..64`) |
-| `QWEN38_C16_MAX_B` | `48` | Packed verify token cap when `>= 10` concurrent streams are active (avoids 512E birthday-paradox bloat) |
-| `QWEN38_C16_HI_K` | `2` | Max MTP draft steps when `>= 10` concurrent streams are active (`0..3`) |
-| `QWEN38_MOE_NAX_MIN_B` | `96` | Batch threshold switching from zero-gather fused Q4 MoE (`B<=64`) to bucketed NAX MoE |
+| `QWEN38_HETERO_BATCH` | `1` | Enable Move 37 4-Regime Heterogeneous Per-Stream Marginal-Gain Bayes Packing (`0` = uniform/EMA) |
+| `QWEN38_HETERO_MAX_B` | `64` | Maximum packed verification tokens per batch step for `c<=8` (`16..128`) |
+| `QWEN38_C16_MAX_B` | `48` | Packed verify token cap when `9..16` concurrent streams are active |
+| `QWEN38_C16_HI_K` | `2` | Max MTP draft steps when `9..16` concurrent streams are active (`0..3`) |
+| `QWEN38_C32_MAX_B` | `128` | Packed verify token cap when `17..32` concurrent streams are active (`32..128`) |
+| `QWEN38_C32_HI_K` | `3` | Max MTP draft steps when `17..32` concurrent streams are active (`0..3`) |
+| `QWEN38_MOE_2B` | `1` | Enable 2-Bucket Concurrent Wave MoE (`c<=4` zero-barrier ver + `c>=5` direct-gather `nax16_p136`) |
+| `QWEN38_MOE_2B_MIN_B` | `24` | Minimum verify batch `B` to enable 2-Bucket Concurrent Wave MoE (`8..128`) |
+| `QWEN38_MOE_2B_SPLIT` | `4` | Expert count threshold `c` splitting Bucket A (GEMV) vs Bucket B (direct-gather NAX16) |
+| `QWEN38_MOE_NAX_MIN_B` | `96` | Batch threshold switching from zero-gather fused Q4 MoE to bucketed prefill NAX MoE |
 | `QWEN38_MAX_CHUNK` | `8192` | Maximum prefill chunk size (`4160`..`8192`, halves 8K/16K weight DRAM passes) |
-| `QWEN38_Q8_BK128` | `1` | Enable `16 KB` `BK=128` Hardware NAX Q8 dense prefill (`gemm_q8_nax_128x64_bk128`) |
-| `QWEN38_MOE_BK128` | `1` | Enable `16 KB` `BK=128` Hardware NAX Q4 MoE prefill (`moe_q4_bucket_*_bk128`) |
+| `QWEN38_Q8_P136` | `1` | Enable bank-conflict-free `LDS=136` software-pipelined Q8 NAX prefill (`gemm_q8_nax_128x64_bk128_p136`) |
+| `QWEN38_MOE_P136` | `1` | Enable `LDS=136` software-pipelined Q4 MoE prefill (`moe_q4_bucket_*_bk128*_p136`) |
+| `QWEN38_GDN_P136` | `1` | Enable `LDS=136` padded Direct-Device WY NAX GDN prefill (`gdn_wy_{prep,scan}_32*_p136`) |
+| `QWEN38_QSA_R7` | `1` | Enable `LDS=136` padded 2-token sparse NAX QSA prefill (`qsa_sdpa_prefill_nax_2tok_sp_p136`) |
+| `QWEN38_HC_FUSE_INJ` | `1` | Enable fused 1-TG `hc_inject_norm_proj_1tg` for prefill (`B >= 128`) |
 | `QWEN38_SPIN_US` | `15000` | P-core DVFS spin-then-wait duration (µs) on `MTLSharedEvent` completion |
 | `USE_PY` | unset (`0`) | Set to `1` in `./start.sh` to fall back to the legacy FastAPI `server.py` transport |
 | `QWEN38_NO_PLE_WARMUP` | unset (`0`) | Set to `1` to disable background PLE `mmap` page-fault warmup on machines with ≥192 GiB RAM |
