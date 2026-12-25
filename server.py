@@ -627,7 +627,7 @@ def main():
     ap.add_argument("--model-dir", default=default_model_dir, help="Path to model weights directory (env: MODEL_DIR or QWEN38_MODEL_DIR)")
     ap.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"), help="Bind host (default: 0.0.0.0, env: HOST)")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8114")), help="Bind port (default: 8114, env: PORT)")
-    ap.add_argument("--max-ctx", type=int, default=int(os.environ.get("MAX_CTX", "24576")), help="Max context length per slot (default: 24576, env: MAX_CTX)")
+    ap.add_argument("--max-ctx", type=int, default=int(os.environ.get("MAX_CTX", "262144")), help="Max context length per slot (default: 262144, env: MAX_CTX)")
     ap.add_argument("--max-concurrent", type=int, default=int(os.environ.get("MAX_CONCURRENT", "4")), help="Number of concurrent KV/GDN slots (default: 4)")
     ap.add_argument("--mtp-depth", type=int, default=int(os.environ.get("MTP_DEPTH", "3")), help="Built-in MTP speculation depth (default: 3)")
     ap.add_argument("--batch-k", type=int, default=int(os.environ.get("BATCH_K", "3")), help="Batched concurrent MTP steps per cycle (default: 3)")

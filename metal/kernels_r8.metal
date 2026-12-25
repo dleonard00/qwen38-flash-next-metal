@@ -11,6 +11,7 @@
 
 struct QsaKvOnlyPrepParams {
     uint32_t B, start_pos, stride;
+    int32_t  rope_pos_offset;
     float    eps, rope_theta;
 };
 
@@ -31,6 +32,7 @@ kernel void qsa_kv_only_rope_write(
     uint item = tgid.x, b = tgid.y;
     if (b >= p.B) return;
     uint kv_pos = p.start_pos + b;
+    uint rope_pos = (uint)max(0, (int)kv_pos + p.rope_pos_offset);
     device const bfloat* row = kv_fused + (uint64_t)b * p.stride;
     threadgroup float sbuf[4];
 
@@ -52,7 +54,7 @@ kernel void qsa_kv_only_rope_write(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 32u) {
             float lo = sm64[tid], hi = sm64[tid + 32u];
-            apply_rope_64_pair(lo, hi, kv_pos, tid, p.rope_theta);
+            apply_rope_64_pair(lo, hi, rope_pos, tid, p.rope_theta);
             kd[tid]       = (bfloat)lo;
             kd[tid + 32u] = (bfloat)hi;
         } else if (tid >= 64u) {
@@ -352,7 +354,7 @@ struct RaggedQsaSlot {
     uint32_t start_pos;
     uint32_t g_start;
     uint32_t g_count;
-    uint32_t pad0;
+    int32_t  rope_pos_offset;
 };
 
 struct RaggedQsaParams {
@@ -379,6 +381,7 @@ kernel void qsa_qkv_rope_write_ragged_3d(
     if (b >= sd.n_tok) return;
 
     uint kv_pos = sd.start_pos + b;
+    uint rope_pos = (uint)max(0, (int)kv_pos + sd.rope_pos_offset);
     device bfloat* row = fused + (uint64_t)(sd.row_off + b) * p.fused_stride;
     threadgroup float sbuf[4];
 
@@ -393,7 +396,7 @@ kernel void qsa_qkv_rope_write_ragged_3d(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 32u) {
             float lo = sm64[tid], hi = sm64[tid + 32u];
-            apply_rope_64_pair(lo, hi, kv_pos, tid, p.rope_theta);
+            apply_rope_64_pair(lo, hi, rope_pos, tid, p.rope_theta);
             qh[tid]       = (bfloat)lo;
             qh[tid + 32u] = (bfloat)hi;
         } else if (tid >= 64u) {
@@ -418,7 +421,7 @@ kernel void qsa_qkv_rope_write_ragged_3d(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 32u) {
             float lo = sm64[tid], hi = sm64[tid + 32u];
-            apply_rope_64_pair(lo, hi, kv_pos, tid, p.rope_theta);
+            apply_rope_64_pair(lo, hi, rope_pos, tid, p.rope_theta);
             kd[tid]       = (bfloat)lo;
             kd[tid + 32u] = (bfloat)hi;
         } else if (tid >= 64u) {
@@ -436,7 +439,7 @@ kernel void qsa_qkv_rope_write_ragged_3d(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 32u) {
             float lo = sm64[tid], hi = sm64[tid + 32u];
-            apply_rope_64_pair(lo, hi, kv_pos, tid, p.rope_theta);
+            apply_rope_64_pair(lo, hi, rope_pos, tid, p.rope_theta);
             iqh[tid]       = (bfloat)lo;
             iqh[tid + 32u] = (bfloat)hi;
         } else if (tid >= 64u) {
@@ -463,6 +466,7 @@ kernel void qsa_idx_compress_ragged_3d(
     if (tgid.x >= sd.g_count) return;
     uint g = sd.g_start + tgid.x;
     uint t0 = g * 4u;
+    uint t0_rope = (uint)max(0, (int)t0 + sd.rope_pos_offset);
     float m = 0.25f * (
         (float)sd.idx_k_raw[(uint64_t)(t0 + 0u) * 128ull + tid] +
         (float)sd.idx_k_raw[(uint64_t)(t0 + 1u) * 128ull + tid] +
@@ -479,7 +483,7 @@ kernel void qsa_idx_compress_ragged_3d(
     device bfloat* dst = sd.idx_k_comp + (uint64_t)g * 128ull;
     if (tid < 32u) {
         float lo = sm64[tid], hi = sm64[tid + 32u];
-        apply_rope_64_pair(lo, hi, t0, tid, p.rope_theta);
+        apply_rope_64_pair(lo, hi, t0_rope, tid, p.rope_theta);
         dst[tid]       = (bfloat)lo;
         dst[tid + 32u] = (bfloat)hi;
     } else if (tid >= 64u) {

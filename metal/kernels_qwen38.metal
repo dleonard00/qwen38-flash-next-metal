@@ -63,6 +63,29 @@ kernel void embed_q4_to_hc(
     }
 }
 
+// Scatter BF16 multimodal vision/video embeddings [num_mm, H] into [B, num_streams, H] at local token indices mm_pos[i]
+// Grid = (ceil((H/4) / 256) = 3, num_mm), TG = (256)
+struct ScatterMmParams { uint32_t num_mm, H, num_streams, pad0; };
+
+kernel void scatter_mm_embeds_to_hc(
+    device const int32_t* mm_pos [[buffer(0)]], // [num_mm] local token index in [0..B-1]
+    device const bfloat* mm_emb  [[buffer(1)]], // [num_mm, H]
+    device bfloat* out           [[buffer(2)]], // [B, num_streams, H]
+    constant ScatterMmParams& p  [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    uint i = tgid.y;
+    uint d = (tgid.x * 256u + tid) * 4u;
+    if (i >= p.num_mm || d >= p.H) return;
+    int32_t tok_idx = mm_pos[i];
+    if (tok_idx < 0) return;
+    bfloat4 v = *(device const bfloat4*)(mm_emb + (uint64_t)i * p.H + d);
+    for (uint st = 0u; st < p.num_streams; ++st) {
+        *(device bfloat4*)(out + ((uint64_t)(uint)tok_idx * p.num_streams + st) * p.H + d) = v;
+    }
+}
+
 // --- 2. Grouped RMSNorm & GatedResidual Hyper-Connections ---
 struct RmsGrpParams { uint32_t B, n_groups, group_size; float eps; };
 
@@ -1441,6 +1464,7 @@ kernel void gdn_norm_sigmoid_gate_v4(
 
 struct QsaPrepParams {
     uint32_t B, start_pos, stride, tree_br0_len, tree_fork_pos;
+    int32_t  rope_pos_offset;
     float    eps, rope_theta;
 };
 
@@ -1464,8 +1488,9 @@ kernel void qsa_qkv_rope_write(
     uint item = tgid.x, b = tgid.y;
     if (b >= p.B) return;
     uint kv_pos   = p.start_pos + b;
-    uint rope_pos = (p.tree_br0_len > 0u && b >= p.tree_br0_len)
+    uint base_pos = (p.tree_br0_len > 0u && b >= p.tree_br0_len)
                     ? (p.tree_fork_pos + 1u + (b - p.tree_br0_len)) : kv_pos;
+    uint rope_pos = (uint)max(0, (int)base_pos + p.rope_pos_offset);
     device bfloat* row = fused + (uint64_t)b * p.stride;
     threadgroup float sbuf[4];
 
@@ -1541,6 +1566,7 @@ kernel void qsa_qkv_rope_write(
 
 struct QsaPrepPackParams {
     uint32_t B, start_pos, stride, dense_n, sp_pad;
+    int32_t  rope_pos_offset;
     float    eps, rope_theta;
 };
 
@@ -1563,7 +1589,8 @@ kernel void qsa_qkv_rope_write_pack(
 ) {
     uint item = tgid.x, b = tgid.y;
     if (b >= p.B) return;
-    uint kv_pos = p.start_pos + b;
+    uint kv_pos   = p.start_pos + b;
+    uint rope_pos = (uint)max(0, (int)kv_pos + p.rope_pos_offset);
     device bfloat* row = fused + (uint64_t)b * p.stride;
     threadgroup float sbuf[4];
 
@@ -1587,7 +1614,7 @@ kernel void qsa_qkv_rope_write_pack(
         }
         if (tid < 32u) {
             float lo = sm64[tid], hi = sm64[tid + 32u];
-            apply_rope_64_pair(lo, hi, kv_pos, tid, p.rope_theta);
+            apply_rope_64_pair(lo, hi, rope_pos, tid, p.rope_theta);
             bfloat blo = (bfloat)lo, bhi = (bfloat)hi;
             if (do_pack) { qp[tid] = blo; qp[tid + 32u] = bhi; }
             else         { qh[tid] = blo; qh[tid + 32u] = bhi; }
@@ -1621,7 +1648,7 @@ kernel void qsa_qkv_rope_write_pack(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 32u) {
             float lo = sm64[tid], hi = sm64[tid + 32u];
-            apply_rope_64_pair(lo, hi, kv_pos, tid, p.rope_theta);
+            apply_rope_64_pair(lo, hi, rope_pos, tid, p.rope_theta);
             kd[tid]       = (bfloat)lo;
             kd[tid + 32u] = (bfloat)hi;
         } else if (tid >= 64u) {
@@ -1639,7 +1666,7 @@ kernel void qsa_qkv_rope_write_pack(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 32u) {
             float lo = sm64[tid], hi = sm64[tid + 32u];
-            apply_rope_64_pair(lo, hi, kv_pos, tid, p.rope_theta);
+            apply_rope_64_pair(lo, hi, rope_pos, tid, p.rope_theta);
             iq[tid]       = (bfloat)lo;
             iq[tid + 32u] = (bfloat)hi;
         } else if (tid >= 64u) {
@@ -1650,9 +1677,14 @@ kernel void qsa_qkv_rope_write_pack(
     }
 }
 
-struct IdxCompParams { uint32_t g_start, g_count; float eps, rope_theta; };
+struct IdxCompParams {
+    uint32_t g_start, g_count;
+    int32_t  rope_pos_offset;
+    uint32_t pad0;
+    float    eps, rope_theta;
+};
 
-// Compress complete 4-token groups [4*g .. 4*g+3]: mean -> RMSNorm(idx_k_norm) -> RoPE(4*g) -> idx_k_comp[g]!
+// Compress complete 4-token groups [4*g .. 4*g+3]: mean -> RMSNorm(idx_k_norm) -> RoPE(4*g + offset) -> idx_k_comp[g]!
 // Grid = (g_count), TG = (128)
 kernel void qsa_idx_compress_groups(
     device const bfloat* idx_k_raw [[buffer(0)]],
@@ -1667,6 +1699,7 @@ kernel void qsa_idx_compress_groups(
     if (tgid >= p.g_count) return;
     uint g = p.g_start + tgid;
     uint t0 = g * 4u;
+    uint t0_rope = (uint)max(0, (int)t0 + p.rope_pos_offset);
     float m = 0.25f * (
         (float)idx_k_raw[(uint64_t)(t0 + 0u) * 128ull + tid] +
         (float)idx_k_raw[(uint64_t)(t0 + 1u) * 128ull + tid] +
@@ -1683,11 +1716,216 @@ kernel void qsa_idx_compress_groups(
     device bfloat* dst = idx_k_comp + (uint64_t)g * 128ull;
     if (tid < 32u) {
         float lo = sm64[tid], hi = sm64[tid + 32u];
-        apply_rope_64_pair(lo, hi, t0, tid, p.rope_theta);
+        apply_rope_64_pair(lo, hi, t0_rope, tid, p.rope_theta);
         dst[tid]       = (bfloat)lo;
         dst[tid + 32u] = (bfloat)hi;
     } else if (tid >= 64u) {
         dst[tid] = (bfloat)nv;
+    }
+}
+
+// --- 6b. Qwen3.8-VL 3D Interleaved M-RoPE Prefill Kernels (mrope_section=[11,11,10]) ---
+struct QsaMropePrepParams {
+    uint32_t B, start_pos, stride, pos3d_base_pos, pos3d_stride;
+    float    eps, rope_theta;
+};
+
+// Grid = (31, B), TG = (128)
+kernel void qsa_qkv_rope_write_mrope(
+    device bfloat* fused          [[buffer(0)]], // [B, 13952]
+    device const bfloat* q_nw     [[buffer(1)]], // [256]
+    device const bfloat* k_nw     [[buffer(2)]], // [256]
+    device const bfloat* iq_nw    [[buffer(3)]], // [128]
+    device bfloat* k_cache        [[buffer(4)]], // [max_ctx, 512]
+    device bfloat* v_cache        [[buffer(5)]], // [max_ctx, 512]
+    device bfloat* idx_k_raw      [[buffer(6)]], // [max_ctx, 128]
+    device const int32_t* pos3d_b [[buffer(7)]], // [3, pos3d_stride] row-major (T, H, W)
+    constant QsaMropePrepParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    uint item = tgid.x, b = tgid.y;
+    if (b >= p.B) return;
+    uint kv_pos = p.start_pos + b;
+    uint lb = kv_pos - p.pos3d_base_pos;
+    int3 pos3d = int3(
+        pos3d_b[lb],
+        pos3d_b[(uint64_t)p.pos3d_stride + lb],
+        pos3d_b[(uint64_t)p.pos3d_stride * 2ull + lb]
+    );
+    device bfloat* row = fused + (uint64_t)b * p.stride;
+    threadgroup float sbuf[4];
+
+    if (item < 24u) {
+        device bfloat* qh = row + (uint64_t)item * 512ull;
+        float v0 = (float)qh[tid], v1 = (float)qh[tid + 128u];
+        float inv = rsqrt(block_sum<128>(v0 * v0 + v1 * v1, sbuf, lane, sg) / 256.0f + p.eps);
+        float n0 = (float)(bfloat)(v0 * inv * (float)q_nw[tid]);
+        float n1 = (float)(bfloat)(v1 * inv * (float)q_nw[tid + 128u]);
+        threadgroup float sm64[64];
+        if (tid < 64u) sm64[tid] = n0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            float lo = sm64[tid], hi = sm64[tid + 32u];
+            apply_mrope_64_pair(lo, hi, pos3d, tid, p.rope_theta);
+            qh[tid]       = (bfloat)lo;
+            qh[tid + 32u] = (bfloat)hi;
+        } else if (tid >= 64u) {
+            qh[tid] = (bfloat)n0;
+        }
+        qh[tid + 128u] = (bfloat)n1;
+    } else if (item < 26u) {
+        uint kh = item - 24u;
+        device const bfloat* ks = row + 12288ull + (uint64_t)kh * 256ull;
+        device const bfloat* vs = row + 12800ull + (uint64_t)kh * 256ull;
+        device bfloat* kd = k_cache + (uint64_t)kv_pos * 512ull + (uint64_t)kh * 256ull;
+        device bfloat* vd = v_cache + (uint64_t)kv_pos * 512ull + (uint64_t)kh * 256ull;
+        vd[tid]        = vs[tid];
+        vd[tid + 128u] = vs[tid + 128u];
+
+        float v0 = (float)ks[tid], v1 = (float)ks[tid + 128u];
+        float inv = rsqrt(block_sum<128>(v0 * v0 + v1 * v1, sbuf, lane, sg) / 256.0f + p.eps);
+        float n0 = (float)(bfloat)(v0 * inv * (float)k_nw[tid]);
+        float n1 = (float)(bfloat)(v1 * inv * (float)k_nw[tid + 128u]);
+        threadgroup float sm64[64];
+        if (tid < 64u) sm64[tid] = n0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            float lo = sm64[tid], hi = sm64[tid + 32u];
+            apply_mrope_64_pair(lo, hi, pos3d, tid, p.rope_theta);
+            kd[tid]       = (bfloat)lo;
+            kd[tid + 32u] = (bfloat)hi;
+        } else if (tid >= 64u) {
+            kd[tid] = (bfloat)n0;
+        }
+        kd[tid + 128u] = (bfloat)n1;
+    } else if (item < 30u) {
+        uint ih = item - 26u;
+        device bfloat* iq = row + 13312ull + (uint64_t)ih * 128ull;
+        float v = (float)iq[tid];
+        float inv = rsqrt(block_sum<128>(v * v, sbuf, lane, sg) / 128.0f + p.eps);
+        float nv = (float)(bfloat)(v * inv * (float)iq_nw[tid]);
+        threadgroup float sm64[64];
+        if (tid < 64u) sm64[tid] = nv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            float lo = sm64[tid], hi = sm64[tid + 32u];
+            apply_mrope_64_pair(lo, hi, pos3d, tid, p.rope_theta);
+            iq[tid]       = (bfloat)lo;
+            iq[tid + 32u] = (bfloat)hi;
+        } else if (tid >= 64u) {
+            iq[tid] = (bfloat)nv;
+        }
+    } else if (item == 30u) {
+        idx_k_raw[(uint64_t)kv_pos * 128ull + tid] = row[13824ull + tid];
+    }
+}
+
+struct IdxCompMropeParams {
+    uint32_t g_start, g_count, pos3d_base_pos, pos3d_stride;
+    float    eps, rope_theta;
+};
+
+// Grid = (g_count), TG = (128)
+kernel void qsa_idx_compress_groups_mrope(
+    device const bfloat* idx_k_raw [[buffer(0)]],
+    device const bfloat* ik_nw     [[buffer(1)]], // [128]
+    device bfloat* idx_k_comp      [[buffer(2)]],
+    device const int32_t* pos3d_b  [[buffer(3)]], // [3, pos3d_stride]
+    constant IdxCompMropeParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (tgid >= p.g_count) return;
+    uint g = p.g_start + tgid;
+    uint t0 = g * 4u;
+    uint lb = t0 - p.pos3d_base_pos;
+    int3 pos3d = int3(
+        pos3d_b[lb],
+        pos3d_b[(uint64_t)p.pos3d_stride + lb],
+        pos3d_b[(uint64_t)p.pos3d_stride * 2ull + lb]
+    );
+    float m = 0.25f * (
+        (float)idx_k_raw[(uint64_t)(t0 + 0u) * 128ull + tid] +
+        (float)idx_k_raw[(uint64_t)(t0 + 1u) * 128ull + tid] +
+        (float)idx_k_raw[(uint64_t)(t0 + 2u) * 128ull + tid] +
+        (float)idx_k_raw[(uint64_t)(t0 + 3u) * 128ull + tid]
+    );
+    float mb = (float)(bfloat)m;
+    threadgroup float sbuf[4];
+    float inv = rsqrt(block_sum<128>(mb * mb, sbuf, lane, sg) / 128.0f + p.eps);
+    float nv = (float)(bfloat)(mb * inv * (float)ik_nw[tid]);
+    threadgroup float sm64[64];
+    if (tid < 64u) sm64[tid] = nv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device bfloat* dst = idx_k_comp + (uint64_t)g * 128ull;
+    if (tid < 32u) {
+        float lo = sm64[tid], hi = sm64[tid + 32u];
+        apply_mrope_64_pair(lo, hi, pos3d, tid, p.rope_theta);
+        dst[tid]       = (bfloat)lo;
+        dst[tid + 32u] = (bfloat)hi;
+    } else if (tid >= 64u) {
+        dst[tid] = (bfloat)nv;
+    }
+}
+
+// MTP KV-only prep with 3D M-RoPE (Grid = (3, B), TG = (128))
+kernel void qsa_kv_only_rope_write_mrope(
+    device const bfloat* kv_fused   [[buffer(0)]], // [B, 1664]
+    device const bfloat* k_nw       [[buffer(1)]], // [256]
+    device bfloat* k_cache          [[buffer(2)]], // [max_ctx, 512]
+    device bfloat* v_cache          [[buffer(3)]], // [max_ctx, 512]
+    device bfloat* idx_k_raw        [[buffer(4)]], // [max_ctx, 128]
+    device const int32_t* pos3d_b   [[buffer(5)]], // [3, pos3d_stride]
+    constant QsaMropePrepParams& p  [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    uint item = tgid.x, b = tgid.y;
+    if (b >= p.B) return;
+    uint kv_pos = p.start_pos + b;
+    uint lb = kv_pos - p.pos3d_base_pos;
+    int3 pos3d = int3(
+        pos3d_b[lb],
+        pos3d_b[(uint64_t)p.pos3d_stride + lb],
+        pos3d_b[(uint64_t)p.pos3d_stride * 2ull + lb]
+    );
+    device const bfloat* row = kv_fused + (uint64_t)b * p.stride;
+    threadgroup float sbuf[4];
+
+    if (item < 2u) {
+        uint kh = item;
+        device const bfloat* ks = row + (uint64_t)kh * 256ull;
+        device const bfloat* vs = row + 512ull + (uint64_t)kh * 256ull;
+        device bfloat* kd = k_cache + (uint64_t)kv_pos * 512ull + (uint64_t)kh * 256ull;
+        device bfloat* vd = v_cache + (uint64_t)kv_pos * 512ull + (uint64_t)kh * 256ull;
+        vd[tid] = vs[tid];
+        vd[tid + 128u] = vs[tid + 128u];
+
+        float v0 = (float)ks[tid], v1 = (float)ks[tid + 128u];
+        float inv = rsqrt(block_sum<128>(v0 * v0 + v1 * v1, sbuf, lane, sg) / 256.0f + p.eps);
+        float n0 = (float)(bfloat)(v0 * inv * (float)k_nw[tid]);
+        float n1 = (float)(bfloat)(v1 * inv * (float)k_nw[tid + 128u]);
+        threadgroup float sm64[64];
+        if (tid < 64u) sm64[tid] = n0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            float lo = sm64[tid], hi = sm64[tid + 32u];
+            apply_mrope_64_pair(lo, hi, pos3d, tid, p.rope_theta);
+            kd[tid]       = (bfloat)lo;
+            kd[tid + 32u] = (bfloat)hi;
+        } else if (tid >= 64u) {
+            kd[tid] = (bfloat)n0;
+        }
+        kd[tid + 128u] = (bfloat)n1;
+    } else if (item == 2u) {
+        idx_k_raw[(uint64_t)kv_pos * 128ull + tid] = row[1536ull + tid];
     }
 }
 

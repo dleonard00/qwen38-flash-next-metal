@@ -35,6 +35,7 @@ public:
     ~PrefixCache() { clear(); }
 
     void attach_ctx(MMContext* ctx) { ctx_ = ctx; }
+    size_t max_bytes() const { return max_bytes_; }
 
     bool has_match(const int32_t* prompt, size_t len) const {
         if (!ctx_ || len < 64u) return false;
@@ -56,7 +57,7 @@ public:
     }
 
     uint32_t restore_longest(const std::vector<int32_t>& prompt, KVCacheSlot& dst, bool allow_exact = true) {
-        if (!ctx_) return 0u;
+        if (!ctx_ || dst.is_multimodal) return 0u;
         auto best_it = entries_.end();
         size_t best_len = 0;
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
@@ -147,7 +148,7 @@ public:
     }
 
     void save(const int32_t* toks, uint32_t n, const KVCacheSlot& src) {
-        if (!ctx_ || n < 32u) return;
+        if (!ctx_ || n < 32u || src.is_multimodal) return;
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (it->tokens.size() == n && std::memcmp(it->tokens.data(), toks, n * sizeof(int32_t)) == 0) {
                 entries_.splice(entries_.begin(), entries_, it);
@@ -185,6 +186,7 @@ public:
         e.off_mtp_kv    = off; off += a256(mtp_kv_tot);
         e.off_mtp_hc    = off; off += a256(mtp_hc_sz);
         e.bytes         = (off + 4095ull) & ~4095ull;
+        if (e.bytes > max_bytes_) return;
 
         while (cur_bytes_ + e.bytes > max_bytes_ && !entries_.empty()) {
             if (entries_.back().gpu_buf) mm_buf_free(ctx_, entries_.back().gpu_buf);
@@ -238,7 +240,7 @@ public:
                         const GpuSlice& snap_ple_conv, const int32_t snap_ple_prev[2],
                         const GpuSlice& snap_gdn_conv, const GpuSlice& snap_gdn_state,
                         const GpuSlice& snap_mtp_hc, uint32_t snap_mtp_pos) {
-        if (!ctx_ || n < 32u) return;
+        if (!ctx_ || n < 32u || src.is_multimodal) return;
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (it->tokens.size() == n && std::memcmp(it->tokens.data(), toks, n * sizeof(int32_t)) == 0) {
                 entries_.splice(entries_.begin(), entries_, it);
@@ -275,6 +277,7 @@ public:
         e.off_mtp_kv    = off; off += a256(mtp_kv_tot);
         e.off_mtp_hc    = off; off += a256(mtp_hc_sz);
         e.bytes         = (off + 4095ull) & ~4095ull;
+        if (e.bytes > max_bytes_) return;
 
         while (cur_bytes_ + e.bytes > max_bytes_ && !entries_.empty()) {
             if (entries_.back().gpu_buf) mm_buf_free(ctx_, entries_.back().gpu_buf);

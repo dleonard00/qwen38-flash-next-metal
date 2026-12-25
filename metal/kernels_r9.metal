@@ -160,6 +160,7 @@ kernel void qsa_kv_only_rope_write_ragged_3d(
     if (b >= sd.n_tok) return;
 
     uint kv_pos = sd.start_pos + b;
+    uint rope_pos = (uint)max(0, (int)kv_pos + sd.rope_pos_offset);
     device const bfloat* row = kv_fused + (uint64_t)(sd.row_off + b) * p.fused_stride;
     threadgroup float sbuf[4];
 
@@ -181,7 +182,7 @@ kernel void qsa_kv_only_rope_write_ragged_3d(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 32u) {
             float lo = sm64[tid], hi = sm64[tid + 32u];
-            apply_rope_64_pair(lo, hi, kv_pos, tid, p.rope_theta);
+            apply_rope_64_pair(lo, hi, rope_pos, tid, p.rope_theta);
             kd[tid]       = (bfloat)lo;
             kd[tid + 32u] = (bfloat)hi;
         } else if (tid >= 64u) {

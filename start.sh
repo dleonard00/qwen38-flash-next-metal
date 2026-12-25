@@ -17,7 +17,7 @@ export MODEL_DIR="${QWEN38_MODEL_DIR:-${MODEL_DIR:-$_DEFAULT_MODEL}}"
 export QWEN38_MODEL_DIR="$MODEL_DIR"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8114}"
-MAX_CTX="${MAX_CTX:-24576}"
+MAX_CTX="${MAX_CTX:-262144}"
 if [[ -z "${MAX_CONCURRENT:-}" ]]; then
     _MEM_GB=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 137438953472) / 1073741824 ))
     if (( _MEM_GB >= 256 )); then MAX_CONCURRENT=64; elif (( _MEM_GB >= 96 )); then MAX_CONCURRENT=32; else MAX_CONCURRENT=16; fi
@@ -39,7 +39,7 @@ Environment variables:
   MODEL_DIR / QWEN38_MODEL_DIR  Path to model weights (default: \$HOME/models/ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw)
   HOST                          Bind host (default: 0.0.0.0)
   PORT                          Bind port (default: 8114)
-  MAX_CTX                       Max context per slot (default: 24576)
+  MAX_CTX                       Max context per slot (default: 262144)
   MAX_CONCURRENT                Max concurrent slots (default: 16)
   MTP_DEPTH                     Single-stream MTP depth (default: 3)
   BATCH_K                       Concurrent batch MTP depth (default: 3)

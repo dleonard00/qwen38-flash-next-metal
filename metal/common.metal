@@ -65,12 +65,42 @@ inline float4 unpack_q8_4(uint w) {
     return float4(as_type<uchar4>(w));
 }
 
+// Exact FP64-rounded-to-FP32 inv_freq table for theta=1e7, rope_dim=64 (32 frequency pairs)
+constant float ROPE_INV_FREQ_1E7[32] = {
+    1.000000000e+00f, 6.042963862e-01f, 3.651741147e-01f, 2.206734121e-01f,
+    1.333521456e-01f, 8.058422059e-02f, 4.869675264e-02f, 2.942727134e-02f,
+    1.778279431e-02f, 1.074607857e-02f, 6.493816152e-03f, 3.924189601e-03f,
+    2.371373819e-03f, 1.433012541e-03f, 8.659643354e-04f, 5.232990952e-04f,
+    3.162277571e-04f, 1.910952997e-04f, 1.154782003e-04f, 6.978306192e-05f,
+    4.216964953e-05f, 2.548296834e-05f, 1.539926598e-05f, 9.305720596e-06f,
+    5.623413472e-06f, 3.398208264e-06f, 2.053525122e-06f, 1.240937763e-06f,
+    7.498941841e-07f, 4.531583500e-07f, 2.738419767e-07f, 1.654817083e-07f,
+};
+
+inline float rope_inv_freq_64(uint pair_idx, float theta) {
+    return (theta == 10000000.0f) ? ROPE_INV_FREQ_1E7[pair_idx]
+                                  : metal::precise::pow(theta, -((float)(pair_idx * 2u) / 64.0f));
+}
+
 // Exact partial RoPE (first 64 dims of head, half-rotated: pairs (i, i+32), theta=1e7)
+// Uses exact precomputed inv_freq + metal::precise::sincos for large angles up to 262,144!
 inline void apply_rope_64_pair(thread float& x_lo, thread float& x_hi, uint pos, uint pair_idx, float theta) {
-    float inv_freq = metal::pow(theta, -((float)(pair_idx * 2u) / 64.0f));
-    float angle = (float)pos * inv_freq;
-    float c = metal::cos(angle);
-    float s = metal::sin(angle);
+    float angle = (float)pos * rope_inv_freq_64(pair_idx, theta);
+    float c;
+    float s = (pos >= 4096u) ? metal::precise::sincos(angle, c) : metal::sincos(angle, c);
+    float a = x_lo, b = x_hi;
+    x_lo = a * c - b * s;
+    x_hi = b * c + a * s;
+}
+
+// Exact 3D Interleaved M-RoPE for Qwen3.8-VL (mrope_section=[11, 11, 10], partial_rotary_factor=0.25 -> 32 pairs):
+// Axis layout: pair_idx % 3 -> [T, H, W, T, H, W, ..., T, H, W, T, H] (11 T, 11 H, 10 W).
+inline void apply_mrope_64_pair(thread float& x_lo, thread float& x_hi, int3 pos3d, uint pair_idx, float theta) {
+    uint axis = pair_idx % 3u;
+    int p = (axis == 0u) ? pos3d.x : ((axis == 1u) ? pos3d.y : pos3d.z);
+    float angle = (float)p * rope_inv_freq_64(pair_idx, theta);
+    float c;
+    float s = metal::precise::sincos(angle, c);
     float a = x_lo, b = x_hi;
     x_lo = a * c - b * s;
     x_hi = b * c + a * s;

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 #include "config.hpp"
 #include "sampler.hpp"
@@ -125,6 +126,10 @@ struct KVCacheSlot {
     GpuSlice      mtp_pend_hc; // [16, 10240] BF16 queued exact target hidden states for 0.07 ms MTP KV refresh
     GpuSlice      mtp_pend_id; // [16] int32
 
+    // Long slots (0..LONG_SLOTS-1) own a tiered growable QSA arena (24K -> 64K -> 128K -> 256K)
+    // so cold startup RSS stays flat (~70 GiB) while scaling cleanly to 262,144 with 0.00 MB swap!
+    std::unique_ptr<MetalArena> owned_qsa_arena;
+
     uint32_t max_ctx = 0;
     uint32_t ring_slots = GdnLayerState::RING_SLOTS;
     uint32_t seq_len = 0;
@@ -136,6 +141,13 @@ struct KVCacheSlot {
     bool     has_mtp = false;
     bool     allocated = false;
 
+    // Qwen3.8-VL 3D M-RoPE state (0 / false on text-only slots -> zero decode overhead!)
+    int32_t  rope_pos_offset = 0;
+    bool     is_multimodal = false;
+    bool     has_tail_grp_pos3d = false;
+    uint32_t tail_grp_idx = 0;
+    int32_t  tail_grp_pos3d[3] = {0, 0, 0};
+
     // Move 37 R8: Zero-Copy Live-Slot QSA Sub-Prefix Reuse (tracks exact tokens intact in qsa[0..11] & mtp_qsa!)
     std::vector<int32_t> live_prefix_tokens;
     uint32_t live_mtp_pos = 0;
@@ -144,38 +156,74 @@ struct KVCacheSlot {
     XorShift64          rng{42ull};
     PromptLookupDrafter pld;
 
-    void allocate(MetalArena& gdn_arena, MetalArena& qsa_arena, uint32_t max_ctx_len, bool with_mtp,
-                  uint32_t gdn_ring_slots = GdnLayerState::RING_SLOTS) {
-        if (allocated) return;
-        max_ctx = max_ctx_len;
+    static size_t qsa_pool_bytes(uint32_t ctx_len, bool with_mtp) {
+        auto a256 = [](size_t v) { return (v + 255ull) & ~255ull; };
+        const size_t kv_bytes   = a256((size_t)ctx_len * Qwen38Config::QSA_KV_DIM * 2ull);
+        const size_t raw_bytes  = a256((size_t)ctx_len * Qwen38Config::IDX_HD * 2ull);
+        const size_t comp_bytes = a256((size_t)((ctx_len + 3u) / 4u + 64u) * Qwen38Config::IDX_HD * 2ull);
+        const size_t one_layer  = 2ull * kv_bytes + raw_bytes + comp_bytes;
+        const size_t n_layers   = Qwen38Config::NUM_QSA_LAYERS + (with_mtp ? 1u : 0u);
+        return n_layers * one_layer + (16ull << 20);
+    }
+
+    void allocate_gdn_parts(MetalArena& gdn_arena, uint32_t gdn_ring_slots) {
         ring_slots = std::clamp<uint32_t>(gdn_ring_slots, 4u, (uint32_t)GdnLayerState::RING_SLOTS);
-        has_mtp = with_mtp;
         for (uint32_t i = 0; i < Qwen38Config::NUM_GDN_LAYERS; ++i) {
             gdn[i].conv_ring  = gdn_arena.alloc((size_t)ring_slots * GdnLayerState::CONV_ONE);
             gdn[i].state_ring = gdn_arena.alloc((size_t)ring_slots * GdnLayerState::STATE_ONE);
         }
         ple.conv_ring = gdn_arena.alloc((size_t)PleLayerState::RING_SLOTS * PleLayerState::CONV_ONE);
+        mtp_hc_save   = gdn_arena.alloc((size_t)Qwen38Config::HC_H * 2ull);
+        mtp_pend_hc   = gdn_arena.alloc(16ull * Qwen38Config::HC_H * 2ull);
+        mtp_pend_id   = gdn_arena.alloc(16ull * sizeof(int32_t));
+    }
 
-        const size_t kv_bytes   = (size_t)max_ctx * Qwen38Config::QSA_KV_DIM * 2ull;
-        const size_t raw_bytes  = (size_t)max_ctx * Qwen38Config::IDX_HD * 2ull;
-        const size_t comp_bytes = (size_t)((max_ctx + 3u) / 4u + 64u) * Qwen38Config::IDX_HD * 2ull;
+    static void alloc_qsa_arrays(MetalArena& qsa_arena, uint32_t ctx_len, bool with_mtp,
+                                 QsaLayerCache out_qsa[Qwen38Config::NUM_QSA_LAYERS],
+                                 QsaLayerCache& out_mtp_qsa) {
+        const size_t kv_bytes   = (size_t)ctx_len * Qwen38Config::QSA_KV_DIM * 2ull;
+        const size_t raw_bytes  = (size_t)ctx_len * Qwen38Config::IDX_HD * 2ull;
+        const size_t comp_bytes = (size_t)((ctx_len + 3u) / 4u + 64u) * Qwen38Config::IDX_HD * 2ull;
         for (uint32_t i = 0; i < Qwen38Config::NUM_QSA_LAYERS; ++i) {
-            qsa[i].k_cache    = qsa_arena.alloc(kv_bytes);
-            qsa[i].v_cache    = qsa_arena.alloc(kv_bytes);
-            qsa[i].idx_k_raw  = qsa_arena.alloc(raw_bytes);
-            qsa[i].idx_k_comp = qsa_arena.alloc(comp_bytes);
+            out_qsa[i].k_cache    = qsa_arena.alloc(kv_bytes);
+            out_qsa[i].v_cache    = qsa_arena.alloc(kv_bytes);
+            out_qsa[i].idx_k_raw  = qsa_arena.alloc(raw_bytes);
+            out_qsa[i].idx_k_comp = qsa_arena.alloc(comp_bytes);
         }
         if (with_mtp) {
-            mtp_qsa.k_cache    = qsa_arena.alloc(kv_bytes);
-            mtp_qsa.v_cache    = qsa_arena.alloc(kv_bytes);
-            mtp_qsa.idx_k_raw  = qsa_arena.alloc(raw_bytes);
-            mtp_qsa.idx_k_comp = qsa_arena.alloc(comp_bytes);
+            out_mtp_qsa.k_cache    = qsa_arena.alloc(kv_bytes);
+            out_mtp_qsa.v_cache    = qsa_arena.alloc(kv_bytes);
+            out_mtp_qsa.idx_k_raw  = qsa_arena.alloc(raw_bytes);
+            out_mtp_qsa.idx_k_comp = qsa_arena.alloc(comp_bytes);
         }
-        mtp_hc_save = gdn_arena.alloc((size_t)Qwen38Config::HC_H * 2ull);
-        mtp_pend_hc = gdn_arena.alloc(16ull * Qwen38Config::HC_H * 2ull);
-        mtp_pend_id = gdn_arena.alloc(16ull * sizeof(int32_t));
+    }
+
+    void allocate(MetalArena& gdn_arena, MetalArena& qsa_arena, uint32_t max_ctx_len, bool with_mtp,
+                  uint32_t gdn_ring_slots = GdnLayerState::RING_SLOTS) {
+        if (allocated) return;
+        max_ctx = max_ctx_len;
+        has_mtp = with_mtp;
+        allocate_gdn_parts(gdn_arena, gdn_ring_slots);
+        alloc_qsa_arrays(qsa_arena, max_ctx, with_mtp, qsa, mtp_qsa);
         allocated = true;
         reset_meta();
+    }
+
+    void allocate_long_owned(MMContext* ctx, MetalArena& gdn_arena, uint32_t init_ctx_len, bool with_mtp,
+                             uint32_t gdn_ring_slots = GdnLayerState::RING_SLOTS) {
+        if (allocated) return;
+        max_ctx = init_ctx_len;
+        has_mtp = with_mtp;
+        allocate_gdn_parts(gdn_arena, gdn_ring_slots);
+        const size_t hint = qsa_pool_bytes(init_ctx_len, with_mtp);
+        owned_qsa_arena = std::make_unique<MetalArena>(ctx, 2ull << 30, hint);
+        alloc_qsa_arrays(*owned_qsa_arena, max_ctx, with_mtp, qsa, mtp_qsa);
+        allocated = true;
+        reset_meta();
+    }
+
+    void release_owned_qsa() {
+        owned_qsa_arena.reset();
     }
 
     // Zero-CPU-memset metadata reset (GPU zero_u32 handles state_ring/conv_ring at 990 GB/s dual-die!)
@@ -186,6 +234,11 @@ struct KVCacheSlot {
         mtp_pend_start = 0;
         accept_ema = 0.78f;
         cal_ema = 1.0f;
+        rope_pos_offset = 0;
+        is_multimodal = false;
+        has_tail_grp_pos3d = false;
+        tail_grp_idx = 0;
+        tail_grp_pos3d[0] = tail_grp_pos3d[1] = tail_grp_pos3d[2] = 0;
         pld.reset();
         ple.cur = 0;
         ple.prev_ids[0] = Qwen38Config::EOS_PLE;

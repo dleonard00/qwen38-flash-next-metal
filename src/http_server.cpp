@@ -7,6 +7,7 @@
 // ============================================================================
 #include "engine.hpp"
 #include "bpe_detok.hpp"
+#include "mm_sidecar_client.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -171,14 +172,22 @@ public:
 };
 
 // Move 37 R9: 8-Worker Pre-Warmed TokenizerPool + C++ Exact-Body LRU Cache (0.01ms hit, 8x burst parallelism!)
+// Byte-budgeted (32 MiB) so 262K prompts never bloat RSS while keeping >=2 recent large prompts hot!
 class TokenizerClient {
 public:
     static constexpr int N_WORKERS = 8;
     static constexpr size_t CACHE_CAP = 64;
+    static constexpr size_t CACHE_MAX_BYTES = 32ull * 1024 * 1024;
+    struct CacheEntry {
+        std::string key;
+        ParsedPrompt val;
+        size_t bytes = 0;
+    };
     TokenizerWorker workers_[N_WORKERS];
     std::atomic<uint32_t> rr_{0};
     std::mutex cache_mu_;
-    std::list<std::pair<std::string, ParsedPrompt>> cache_lru_;
+    std::list<CacheEntry> cache_lru_;
+    size_t cache_bytes_ = 0;
 
     ~TokenizerClient() { stop(); }
 
@@ -217,8 +226,8 @@ public:
         {
             std::lock_guard<std::mutex> lk(cache_mu_);
             for (auto it = cache_lru_.begin(); it != cache_lru_.end(); ++it) {
-                if (it->first == ckey) {
-                    ParsedPrompt hit = it->second;
+                if (it->key == ckey) {
+                    ParsedPrompt hit = it->val;
                     if (it != cache_lru_.begin()) cache_lru_.splice(cache_lru_.begin(), cache_lru_, it);
                     if (!hit.had_explicit_seed && hit.temperature > 1e-6f) {
                         hit.seed = (uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count() & 0xFFFFFFFFull;
@@ -325,9 +334,15 @@ public:
         }
         res.ok = !res.ids.empty();
         if (res.ok) {
+            const size_t ebytes = ckey.size() + res.ids.size() * sizeof(int32_t) + 256ull;
             std::lock_guard<std::mutex> lk(cache_mu_);
-            cache_lru_.emplace_front(std::move(ckey), res);
-            if (cache_lru_.size() > CACHE_CAP) cache_lru_.pop_back();
+            cache_lru_.push_front(CacheEntry{std::move(ckey), res, ebytes});
+            cache_bytes_ += ebytes;
+            while (cache_lru_.size() > CACHE_CAP ||
+                   (cache_lru_.size() > 2u && cache_bytes_ > CACHE_MAX_BYTES)) {
+                cache_bytes_ -= cache_lru_.back().bytes;
+                cache_lru_.pop_back();
+            }
         }
         return res;
     }
@@ -354,6 +369,14 @@ struct GenRequest {
     std::vector<std::string> stop_strings;
     std::atomic<bool> cancelled{false};
 
+    // Optional Qwen3.8-VL multimodal payload (empty / false on text-only path -> zero overhead!)
+    bool is_mm = false;
+    std::vector<int32_t>  mm_positions;
+    std::vector<uint16_t> mm_embeds_bf16;
+    bool has_position_ids_3d = false;
+    std::vector<int32_t>  position_ids_3d;
+    int32_t mrope_delta = 0;
+
     std::mutex q_mu;
     std::condition_variable q_cv;
     std::deque<StreamEvent> q;
@@ -372,6 +395,15 @@ struct GenRequest {
         out = q.front();
         q.pop_front();
         return true;
+    }
+
+    // Returns 1 if an event was popped, 0 on timeout (for SSE : keepalive heartbeats during long prefills)
+    int pop_event_for(StreamEvent& out, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lk(q_mu);
+        if (!q_cv.wait_for(lk, timeout, [&]() { return !q.empty(); })) return 0;
+        out = q.front();
+        q.pop_front();
+        return 1;
     }
 };
 
@@ -590,13 +622,15 @@ public:
             return sid;
         };
 
-        // Partition into cold short prompts eligible for shared-weight `prefill_batch_cold` vs serial `prefill_slot`
+        // Partition into cold short text prompts eligible for shared-weight `prefill_batch_cold` vs serial `prefill_slot`
         std::vector<std::shared_ptr<GenRequest>> cold_reqs;
         std::vector<std::shared_ptr<GenRequest>> serial_reqs;
         uint32_t cold_sum = 0u;
         for (auto& req : batch) {
             uint32_t plen = (uint32_t)req->prompt_ids.size();
-            if (plen >= 2u && plen <= 512u && cold_sum + plen <= 8192u && !eng->has_prefix_match(req->prompt_ids.data(), plen)) {
+            if (!req->is_mm && !req->has_position_ids_3d &&
+                plen >= 2u && plen <= 512u && cold_sum + plen <= 8192u &&
+                !eng->has_prefix_match(req->prompt_ids.data(), plen)) {
                 cold_reqs.push_back(req);
                 cold_sum += plen;
             } else {
@@ -672,15 +706,34 @@ public:
 
         for (auto& req : serial_reqs) {
             uint32_t plen = (uint32_t)req->prompt_ids.size();
-            bool need_long = (plen + (uint32_t)std::max(1, req->max_tokens) > Qwen38Engine::COMPACT_MAX_CTX - 64u);
+            bool need_long = req->is_mm || req->has_position_ids_3d ||
+                             (plen + (uint32_t)std::max(1, req->max_tokens) > Qwen38Engine::COMPACT_MAX_CTX - 64u);
             int sid = take_slot(need_long, active.empty());
             if (sid < 0) { submit(req); continue; }
-            int32_t first_tok = eng->prefill_slot(sid, req->prompt_ids.data(), plen, req->sp, req->sp.seed);
-            uint32_t cached = eng->stats().last_cached_tokens;
-            sync_stats();
-            register_slot(sid, req, first_tok, cached);
-            // Commit deferred zero-split inline prefix cache AFTER token 0 is pushed to the HTTP client!
-            eng->commit_pending_prefix_snap();
+            int32_t first_tok = -1;
+            uint32_t cached = 0u;
+            if (req->is_mm || req->has_position_ids_3d) {
+                first_tok = eng->prefill_embeds_slot(
+                    sid, req->prompt_ids.data(), plen,
+                    req->mm_positions.empty() ? nullptr : req->mm_positions.data(),
+                    req->mm_embeds_bf16.empty() ? nullptr : req->mm_embeds_bf16.data(),
+                    (uint32_t)req->mm_positions.size(),
+                    req->has_position_ids_3d ? req->position_ids_3d.data() : nullptr,
+                    req->mrope_delta, req->sp, req->sp.seed);
+                // Immediately release temporary vision/video embedding buffers after prefill!
+                req->mm_positions.clear();     req->mm_positions.shrink_to_fit();
+                req->mm_embeds_bf16.clear();   req->mm_embeds_bf16.shrink_to_fit();
+                req->position_ids_3d.clear();  req->position_ids_3d.shrink_to_fit();
+                sync_stats();
+                register_slot(sid, req, first_tok, 0u);
+            } else {
+                first_tok = eng->prefill_slot(sid, req->prompt_ids.data(), plen, req->sp, req->sp.seed);
+                cached = eng->stats().last_cached_tokens;
+                sync_stats();
+                register_slot(sid, req, first_tok, cached);
+                // Commit deferred zero-split inline prefix cache AFTER token 0 is pushed to the HTTP client!
+                eng->commit_pending_prefix_snap();
+            }
         }
     }
 
@@ -763,6 +816,7 @@ struct ServerCtx {
     NativeEngineWorker* worker = nullptr;
     BpeDetokenizer* detok = nullptr;
     TokenizerClient* tok_client = nullptr;
+    mm_sidecar::Client* mm_client = nullptr;
     std::string model_name = "ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw";
 };
 
@@ -825,14 +879,18 @@ struct HttpRequest {
     bool keep_alive = true;
 };
 
-static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
+static constexpr size_t MAX_HTTP_HDR  = 256ull * 1024;
+static constexpr size_t MAX_HTTP_BODY = 256ull * 1024 * 1024; // 256 MiB: supports raw MP4 video + 10+ images + 262K prompts!
+
+static bool read_http_request(int fd, std::string& buf, HttpRequest& req, bool& payload_too_large) {
+    payload_too_large = false;
     size_t hdr_end = std::string::npos;
-    char tmp[8192];
+    char tmp[32768];
     while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
         ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
         if (r <= 0) return false;
         buf.append(tmp, (size_t)r);
-        if (buf.size() > 64 * 1024 * 1024) return false;
+        if (buf.size() > MAX_HTTP_HDR) { payload_too_large = true; return false; }
     }
     std::string hdrs = buf.substr(0, hdr_end);
     buf.erase(0, hdr_end + 4);
@@ -884,6 +942,7 @@ static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
                 ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
                 if (r <= 0) return false;
                 buf.append(tmp, (size_t)r);
+                if (buf.size() > MAX_HTTP_BODY) { payload_too_large = true; return false; }
             }
             size_t csz = (size_t)std::strtoull(buf.substr(0, crlf).c_str(), nullptr, 16);
             buf.erase(0, crlf + 2);
@@ -896,6 +955,10 @@ static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
                 buf.erase(0, 2);
                 break;
             }
+            if (csz > MAX_HTTP_BODY || req.body.size() + csz > MAX_HTTP_BODY) {
+                payload_too_large = true;
+                return false;
+            }
             while (buf.size() < csz + 2) {
                 ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
                 if (r <= 0) return false;
@@ -905,6 +968,11 @@ static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
             buf.erase(0, csz + 2);
         }
     } else if (content_length > 0) {
+        if (content_length > MAX_HTTP_BODY) {
+            payload_too_large = true;
+            return false;
+        }
+        if (buf.capacity() < content_length) buf.reserve(content_length);
         while (buf.size() < content_length) {
             ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
             if (r <= 0) return false;
@@ -922,13 +990,15 @@ static std::string make_health_json(ServerCtx* sc) {
     uint64_t prop  = sc->worker->st_prop.load(std::memory_order_relaxed);
     uint64_t acc   = sc->worker->st_acc.load(std::memory_order_relaxed);
     double acc_pct = prop ? (100.0 * (double)acc / (double)prop) : 0.0;
-    char buf[768];
+    uint32_t mctx  = sc->eng ? sc->eng->max_ctx() : 262144u;
+    char buf[896];
     snprintf(buf, sizeof(buf),
-        "{\"status\":\"ok\",\"model\":\"%s\",\"engine\":\"qwen38-flash-next-metal-cpp\","
+        "{\"status\":\"ok\",\"model\":\"%s\",\"engine\":\"qwen38-flash-next-metal-cpp\",\"max_ctx\":%u,"
+        "\"multimodal\":true,\"modalities\":[\"text\",\"image\",\"video\"],"
         "\"stats\":{\"load_ms\":%.2f,\"last_prefill_ms\":%.2f,\"last_prefill_tokens\":%u,"
         "\"last_cached_tokens\":%u,\"total_steps\":%llu,\"total_tokens\":%llu,"
         "\"mtp_proposed\":%llu,\"mtp_accepted\":%llu,\"mtp_accept_pct\":%.2f}}",
-        json_escape(sc->model_name).c_str(),
+        json_escape(sc->model_name).c_str(), mctx,
         sc->worker->st_load_ms.load(std::memory_order_relaxed),
         sc->worker->st_pf_ms.load(std::memory_order_relaxed),
         sc->worker->st_pf_toks.load(std::memory_order_relaxed),
@@ -947,10 +1017,12 @@ static std::string make_models_json(ServerCtx* sc) {
     return std::string(buf);
 }
 
-static std::shared_ptr<GenRequest> make_gen_req(ParsedPrompt& pp) {
+static std::shared_ptr<GenRequest> make_gen_req(ParsedPrompt& pp, uint32_t max_ctx) {
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
-    greq->max_tokens = pp.max_tokens;
+    uint32_t plen = (uint32_t)greq->prompt_ids.size();
+    int room = (plen < max_ctx) ? (int)(max_ctx - plen) : 1;
+    greq->max_tokens = std::max(1, std::min(pp.max_tokens, room));
     greq->sp.temperature = pp.temperature;
     greq->sp.top_p = pp.top_p;
     greq->sp.top_k = pp.top_k;
@@ -959,6 +1031,61 @@ static std::shared_ptr<GenRequest> make_gen_req(ParsedPrompt& pp) {
     greq->in_thinking = pp.in_thinking;
     greq->stop_strings = std::move(pp.stop_strings);
     return greq;
+}
+
+static std::shared_ptr<GenRequest> make_mm_gen_req(
+    mm_sidecar::MMResult& mm,
+    const std::string& raw_body,
+    bool is_openai_chat,
+    uint32_t max_ctx
+) {
+    auto greq = std::make_shared<GenRequest>();
+    greq->prompt_ids = std::move(mm.input_ids);
+    uint32_t plen = (uint32_t)greq->prompt_ids.size();
+    int room = (plen < max_ctx) ? (int)(max_ctx - plen) : 1;
+    greq->max_tokens = std::max(1, std::min(mm.parsed.max_tokens, room));
+
+    float temp = mm.parsed.temperature;
+    float top_p = mm.parsed.top_p;
+    int top_k = mm.parsed.top_k;
+    if (is_openai_chat && raw_body.find("\"temperature\"") == std::string::npos) {
+        temp = 1.0f;
+    }
+    if (raw_body.find("\"top_p\"") == std::string::npos) {
+        top_p = (temp > 0.0f) ? 0.95f : 1.0f;
+    }
+    if (raw_body.find("\"top_k\"") == std::string::npos) {
+        top_k = (temp > 0.0f) ? 20 : 0;
+    }
+    greq->sp.temperature = temp;
+    greq->sp.top_p = top_p;
+    greq->sp.top_k = top_k;
+    greq->sp.min_p = 0.0f;
+    if (mm.parsed.has_seed) {
+        greq->sp.seed = mm.parsed.seed;
+    } else if (temp > 1e-6f) {
+        greq->sp.seed = (uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count() & 0xFFFFFFFFull;
+    } else {
+        greq->sp.seed = 42ull;
+    }
+    greq->in_thinking = mm.parsed.in_thinking;
+    greq->stop_strings = std::move(mm.parsed.stop_strings);
+
+    greq->is_mm = (mm.num_mm_tokens > 0u);
+    greq->mm_positions = std::move(mm.mm_positions);
+    greq->mm_embeds_bf16 = std::move(mm.mm_embeds_bf16);
+    greq->has_position_ids_3d = mm.has_position_ids_3d;
+    greq->position_ids_3d = std::move(mm.position_ids_3d);
+    greq->mrope_delta = mm.mrope_delta;
+    return greq;
+}
+
+static std::string make_ctx_exceeded_json(size_t prompt_len, uint32_t max_ctx) {
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+        "{\"error\":{\"message\":\"Prompt length (%zu tokens) exceeds maximum context length (%u tokens).\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
+        prompt_len, max_ctx);
+    return std::string(buf);
 }
 
 struct TokGuard {
@@ -1380,13 +1507,40 @@ struct ToolStreamFilter {
 
 static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bool adopt_tok = false) {
     TokGuard tg(sc->worker, adopt_tok);
-    ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "openai_chat");
-    if (!pp.ok) {
-        return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
-    }
+    const uint32_t max_ctx = sc->eng->max_ctx();
+    std::shared_ptr<GenRequest> greq;
+    bool is_stream = false;
 
-    auto greq = make_gen_req(pp);
-    tg.submit_and_release(greq);
+    if (sc->mm_client && mm_sidecar::has_multimodal_content(req.body)) {
+        // Multimodal requests never batch into prefill_batch_cold; release burst token immediately so
+        // concurrent text-only requests never wait on image/video encoding!
+        tg.release();
+        mm_sidecar::MMResult mm = sc->mm_client->encode_raw_request(req.body, "/v1/chat/completions");
+        if (!mm.ok) {
+            return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(mm.error) + "\"}", req.keep_alive);
+        }
+        if (mm.seq_len == 0u || mm.seq_len >= max_ctx) {
+            return send_http_json(fd, 400, "Bad Request", make_ctx_exceeded_json(mm.seq_len, max_ctx), req.keep_alive);
+        }
+        if (mm.num_mm_tokens > 0u && mm.hidden_size != Qwen38Config::H) {
+            return send_http_json(fd, 500, "Internal Server Error",
+                "{\"error\":\"multimodal hidden_size mismatch\"}", req.keep_alive);
+        }
+        is_stream = mm.parsed.stream;
+        greq = make_mm_gen_req(mm, req.body, /*is_openai_chat=*/true, max_ctx);
+        sc->worker->submit(greq);
+    } else {
+        ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "openai_chat");
+        if (!pp.ok) {
+            return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+        }
+        if (pp.ids.size() >= max_ctx) {
+            return send_http_json(fd, 400, "Bad Request", make_ctx_exceeded_json(pp.ids.size(), max_ctx), req.keep_alive);
+        }
+        is_stream = pp.stream;
+        greq = make_gen_req(pp, max_ctx);
+        tg.submit_and_release(greq);
+    }
 
     std::string req_id = gen_hex_id("chatcmpl-", 12);
     long long created = (long long)time(nullptr);
@@ -1399,12 +1553,17 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bo
     uint32_t pt = 0, ct = 0, gt = 0;
     const char* finish_reason = "length";
 
-    if (pp.stream) {
+    if (is_stream) {
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         bool first_delta = true;
         ToolStreamFilter tool_filter;
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            int pr = greq->pop_event_for(ev, std::chrono::milliseconds(5000));
+            if (pr == 0) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string sse_batch;
@@ -1625,12 +1784,16 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bo
 
 static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& req, bool adopt_tok = false) {
     TokGuard tg(sc->worker, adopt_tok);
+    const uint32_t max_ctx = sc->eng->max_ctx();
     ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "openai_comp");
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
+    if (pp.ids.size() >= max_ctx) {
+        return send_http_json(fd, 400, "Bad Request", make_ctx_exceeded_json(pp.ids.size(), max_ctx), req.keep_alive);
+    }
 
-    auto greq = make_gen_req(pp);
+    auto greq = make_gen_req(pp, max_ctx);
     tg.submit_and_release(greq);
 
     std::string req_id = gen_hex_id("cmpl-", 12);
@@ -1645,7 +1808,12 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     if (pp.stream) {
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            int pr = greq->pop_event_for(ev, std::chrono::milliseconds(5000));
+            if (pr == 0) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string delta;
@@ -1737,13 +1905,38 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
 
 static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& req, bool adopt_tok = false) {
     TokGuard tg(sc->worker, adopt_tok);
-    ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
-    if (!pp.ok) {
-        return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
-    }
+    const uint32_t max_ctx = sc->eng->max_ctx();
+    std::shared_ptr<GenRequest> greq;
+    bool is_stream = false;
 
-    auto greq = make_gen_req(pp);
-    tg.submit_and_release(greq);
+    if (sc->mm_client && mm_sidecar::has_multimodal_content(req.body)) {
+        tg.release();
+        mm_sidecar::MMResult mm = sc->mm_client->encode_raw_request(req.body, "/v1/messages");
+        if (!mm.ok) {
+            return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(mm.error) + "\"}", req.keep_alive);
+        }
+        if (mm.seq_len == 0u || mm.seq_len >= max_ctx) {
+            return send_http_json(fd, 400, "Bad Request", make_ctx_exceeded_json(mm.seq_len, max_ctx), req.keep_alive);
+        }
+        if (mm.num_mm_tokens > 0u && mm.hidden_size != Qwen38Config::H) {
+            return send_http_json(fd, 500, "Internal Server Error",
+                "{\"error\":\"multimodal hidden_size mismatch\"}", req.keep_alive);
+        }
+        is_stream = mm.parsed.stream;
+        greq = make_mm_gen_req(mm, req.body, /*is_openai_chat=*/false, max_ctx);
+        sc->worker->submit(greq);
+    } else {
+        ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
+        if (!pp.ok) {
+            return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+        }
+        if (pp.ids.size() >= max_ctx) {
+            return send_http_json(fd, 400, "Bad Request", make_ctx_exceeded_json(pp.ids.size(), max_ctx), req.keep_alive);
+        }
+        is_stream = pp.stream;
+        greq = make_gen_req(pp, max_ctx);
+        tg.submit_and_release(greq);
+    }
 
     std::string msg_id = gen_hex_id("msg_", 16);
     std::string esc_model = json_escape(sc->model_name);
@@ -1753,7 +1946,7 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
     uint32_t pt = 0, ct = 0, gt = 0;
     const char* stop_reason = "max_tokens";
 
-    if (pp.stream) {
+    if (is_stream) {
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         std::string start_ev = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"" +
             msg_id + "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" + esc_model +
@@ -1765,7 +1958,12 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
         int cur_btype = -1; // 0 = thinking, 1 = text
         std::string content_tail;
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            int pr = greq->pop_event_for(ev, std::chrono::milliseconds(5000));
+            if (pr == 0) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string sse_batch;
@@ -1943,7 +2141,15 @@ static void handle_client(int fd, ServerCtx* sc, bool has_accept_tok = false) {
     rbuf.reserve(16384);
     while (true) {
         HttpRequest req;
-        if (!read_http_request(fd, rbuf, req)) break;
+        bool payload_too_large = false;
+        if (!read_http_request(fd, rbuf, req, payload_too_large)) {
+            if (payload_too_large) {
+                release_accept_tok();
+                send_http_json(fd, 413, "Payload Too Large",
+                    "{\"error\":{\"message\":\"Request body exceeds 256 MiB limit.\",\"type\":\"invalid_request_error\"}}", false);
+            }
+            break;
+        }
         bool ok = false;
         if (req.method == "POST" && req.path == "/v1/chat/completions") {
             bool adopt = has_accept_tok; has_accept_tok = false;
@@ -1994,7 +2200,7 @@ int main(int argc, char** argv) {
     std::string model_name = getenv("MODEL_NAME") ? getenv("MODEL_NAME") : "ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw";
     std::string host = getenv("HOST") ? getenv("HOST") : "0.0.0.0";
     int port = getenv("PORT") ? atoi(getenv("PORT")) : 8114;
-    uint32_t max_ctx = getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 24576u;
+    uint32_t max_ctx = getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 262144u;
     uint32_t default_slots = 16u;
     {
         uint64_t mem_bytes = 0; size_t sz = sizeof(mem_bytes);
@@ -2011,9 +2217,15 @@ int main(int argc, char** argv) {
     bool use_prefix_cache = true;
     std::string metallib;
     std::string repo_dir = ".";
+    std::string mm_sidecar_dir = getenv("MM_SIDECAR_DIR") ? getenv("MM_SIDECAR_DIR") : "";
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
+        if (a == "-h" || a == "--help") {
+            printf("Usage: qwen38-http [--model-dir DIR] [--host HOST] [--port PORT] [--max-ctx N (default 262144)] "
+                   "[--max-concurrent N] [--mtp-depth N] [--batch-k N] [--metallib PATH] [--repo-dir DIR] [--mm-sidecar-dir DIR]\n");
+            return 0;
+        }
         auto next = [&]() -> std::string { return (i + 1 < argc) ? std::string(argv[++i]) : std::string{}; };
         if (a == "--model" || a == "--model-dir") model_dir = next();
         else if (a == "--model-name") model_name = next();
@@ -2029,6 +2241,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-prefix-cache") use_prefix_cache = false;
         else if (a == "--metallib") metallib = next();
         else if (a == "--repo-dir") repo_dir = next();
+        else if (a == "--mm-sidecar-dir") mm_sidecar_dir = next();
     }
 
     if (metallib.empty()) {
@@ -2078,11 +2291,18 @@ int main(int argc, char** argv) {
     NativeEngineWorker worker;
     worker.start(&eng, slots, batch_k);
 
+    // Lazy Qwen3.8-VL multimodal sidecar client (+0ms boot, +0 GiB RSS on text-only traffic!)
+    mm_sidecar::Config mm_cfg;
+    mm_cfg.model_dir   = model_dir;
+    mm_cfg.sidecar_dir = mm_sidecar_dir;
+    mm_sidecar::Client mm_client(mm_cfg);
+
     ServerCtx sc;
     sc.eng = &eng;
     sc.worker = &worker;
     sc.detok = &detok;
     sc.tok_client = &tok_client;
+    sc.mm_client = &mm_client;
     sc.model_name = model_name;
 
     int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -2116,6 +2336,7 @@ int main(int argc, char** argv) {
     }
 
     worker.shutdown();
+    mm_client.stop();
     tok_client.stop();
     eng.destroy();
     return 0;
